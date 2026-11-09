@@ -42,7 +42,7 @@ describe('governance policy', () => {
     expect(get).toHaveBeenCalledWith(
       'https://api.traccia.ai/api/v1/agents/agent-1/status',
       expect.objectContaining({
-        headers: { Authorization: 'Bearer test-key' },
+        headers: { Authorization: 'Bearer test-key', 'X-Traccia-Caps': 'idempotency_tools' },
       }),
     );
     expect(post).not.toHaveBeenCalled();

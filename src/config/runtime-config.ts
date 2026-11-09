@@ -10,7 +10,14 @@ interface RunIdentity {
   pepEnabled?: boolean;
   /** The govern() run's local fail mode override, or undefined: use init's, else the customer's setting (TRC-342). */
   pepFailMode?: 'open' | 'closed';
+  /** The govern() run's dashboard idempotency settings; undefined where no run opened the slot. */
+  idempotencyTools?: IdempotencyTools;
 }
+
+/** The dashboard's idempotency settings, by the tool name it lists (its own spelling). */
+export type IdempotencyTools = ReadonlyMap<string, Readonly<Record<string, unknown>>>;
+
+export const NO_TOOLS: IdempotencyTools = new Map();
 
 interface RuntimeConfig {
   autoInstrumentTools: boolean;
@@ -176,8 +183,26 @@ export function pepFailMode(): 'open' | 'closed' | undefined {
   return runIdentityStorage.getStore()?.pepFailMode;
 }
 
+/** The current govern() run's dashboard idempotency settings; empty outside a run. */
+export function idempotencyTools(): IdempotencyTools {
+  return runIdentityStorage.getStore()?.idempotencyTools ?? NO_TOOLS;
+}
+
+/** Store the status check's settings in the current run's slot; a no-op outside a run, so none outlive it. */
+export function storeIdempotencyTools(tools: IdempotencyTools): void {
+  const store = runIdentityStorage.getStore();
+  if (store?.idempotencyTools !== undefined) store.idempotencyTools = tools;
+}
+
+/** `idempotencyTools` opens the run's own settings slot; without it a scope reads its parent's. */
 export function runIdentity<T>(
-  identity: { agentId?: string; agentName?: string; pepEnabled?: boolean; pepFailMode?: 'open' | 'closed' },
+  identity: {
+    agentId?: string;
+    agentName?: string;
+    pepEnabled?: boolean;
+    pepFailMode?: 'open' | 'closed';
+    idempotencyTools?: IdempotencyTools;
+  },
   fn: () => T | Promise<T>,
 ): T | Promise<T> {
   const parent = runIdentityStorage.getStore() || {};
@@ -186,5 +211,6 @@ export function runIdentity<T>(
   if (identity.agentName !== undefined) next.agentName = identity.agentName;
   if (identity.pepEnabled !== undefined) next.pepEnabled = identity.pepEnabled;
   if (identity.pepFailMode !== undefined) next.pepFailMode = identity.pepFailMode;
+  if (identity.idempotencyTools !== undefined) next.idempotencyTools = identity.idempotencyTools;
   return runIdentityStorage.run(next, fn);
 }

@@ -5,6 +5,8 @@
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import { createHash } from 'crypto';
 import { resolveClientCredentials } from '../config/client-config';
+import { IdempotencyTools, NO_TOOLS, storeIdempotencyTools } from '../config/runtime-config';
+import { isPlainObject } from './idempotency-key';
 import { govConfig } from './config';
 import * as failMode from './fail-mode';
 import type { PolicyFailMode } from './fail-mode';
@@ -12,6 +14,9 @@ import type { PolicyFailMode } from './fail-mode';
 const DEFAULT_STATUS_PATH = '/api/v1/agents/{agent_id}/status';
 const DEFAULT_BLOCK_PATH = '/api/v1/agents/{agent_id}/blocks';
 const AGENT_STATUSES = ['allowed', 'soft_block', 'hard_block'];
+/** Asks the status check for the dashboard's idempotency settings (idempotency_tools in the answer). */
+export const CAPS_HEADER = 'X-Traccia-Caps';
+export const CAPS = 'idempotency_tools';
 
 export class ApprovalPending extends Error {
   approvalId?: string;
@@ -57,6 +62,37 @@ export class AgentBlockedError extends Error {
   }
 }
 
+export const IDEMPOTENCY_REPEAT = 'idempotency_repeat';
+export const IDEMPOTENCY_UNCONFIRMED = 'idempotency_unconfirmed';
+export const IDEMPOTENCY_IN_FLIGHT = 'idempotency_in_flight';
+export const IDEMPOTENCY_DENY_REASONS = [IDEMPOTENCY_REPEAT, IDEMPOTENCY_UNCONFIRMED, IDEMPOTENCY_IN_FLIGHT] as const;
+export type IdempotencyDenyReason = (typeof IDEMPOTENCY_DENY_REASONS)[number];
+
+/**
+ * An idempotent tool was denied as a repeat of a call with the same key. `reason` is
+ * `idempotency_repeat` (it finished), `idempotency_unconfirmed` (it may have happened) or
+ * `idempotency_in_flight`. `alreadyDone` is true only for a finished one, so a retry can skip it:
+ *
+ *     try { await charge({ order_id, amount }); }
+ *     catch (e) { if (!(e instanceof IdempotencyRepeatError && e.alreadyDone)) throw e; }
+ */
+export class IdempotencyRepeatError extends AgentBlockedError {
+  reason: string;
+
+  constructor(
+    message: string,
+    extras: { reason: string; decisionId?: string; remainingBudgetUsd?: number | null; reasons?: string[] },
+  ) {
+    super(message, extras);
+    this.name = 'IdempotencyRepeatError';
+    this.reason = extras.reason;
+  }
+
+  get alreadyDone(): boolean {
+    return this.reason === IDEMPOTENCY_REPEAT;
+  }
+}
+
 /**
  * govern() or a policy check is missing its API key, endpoint or agent ID.
  * The call is blocked, whatever the fail mode: a misconfigured check never allows.
@@ -76,6 +112,8 @@ interface CacheEntry {
   policyId?: string;
   /** When the request behind it was sent (fail-mode clock): a status fetched before the key was rejected no longer holds. */
   sentAt: number;
+  /** The agent's idempotency settings from the dashboard, so a cache hit carries them too. */
+  idempotencyTools: IdempotencyTools;
 }
 
 class AgentStatusCache {
@@ -87,7 +125,7 @@ class AgentStatusCache {
     this.cache.clear();
   }
 
-  get(key: string): { status: string; policyId?: string } | undefined {
+  get(key: string): { status: string; policyId?: string; idempotencyTools: IdempotencyTools } | undefined {
     const entry = this.cache.get(key);
     if (!entry) {
       return undefined;
@@ -96,11 +134,17 @@ class AgentStatusCache {
       this.cache.delete(key);
       return undefined;
     }
-    return { status: entry.status, policyId: entry.policyId };
+    return { status: entry.status, policyId: entry.policyId, idempotencyTools: entry.idempotencyTools };
   }
 
-  set(key: string, status: string, policyId?: string, sentAt: number = failMode.now()): void {
-    this.cache.set(key, { timestamp: Date.now(), status, policyId, sentAt });
+  set(
+    key: string,
+    status: string,
+    policyId?: string,
+    sentAt: number = failMode.now(),
+    idempotencyTools: IdempotencyTools = NO_TOOLS,
+  ): void {
+    this.cache.set(key, { timestamp: Date.now(), status, policyId, sentAt, idempotencyTools });
   }
 
   sentAt(key: string): number {
@@ -198,8 +242,19 @@ function statusKey(apiKey: string, url: string): string {
   return `${createHash('sha256').update(apiKey).digest('hex')}|${url}`;
 }
 
+/** The answer's idempotency settings by tool name; malformed entries are left out. */
+function idempotencyToolsOf(answer: Record<string, unknown>): IdempotencyTools {
+  const tools = answer.idempotency_tools;
+  if (!isPlainObject(tools)) return NO_TOOLS;
+  const out = new Map<string, Readonly<Record<string, unknown>>>();
+  for (const [name, settings] of Object.entries(tools)) {
+    if (isPlainObject(settings)) out.set(name, Object.freeze({ ...settings }));
+  }
+  return out;
+}
+
 type StatusOutcome =
-  | { outcome: 'ok'; answer: Record<string, unknown> }
+  | { outcome: 'ok'; answer: Record<string, unknown>; idempotencyTools: IdempotencyTools }
   | { outcome: 'rejected'; status: number }
   | { outcome: 'unavailable'; detail: string };
 
@@ -219,7 +274,8 @@ async function fetchStatus(apiKey: string, baseUrl: string, url: string, agentId
   const startedAt = failMode.now();
   let response: AxiosResponse<unknown>;
   try {
-    response = await httpClient.get(url, { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 5000 });
+    const headers = { Authorization: `Bearer ${apiKey}`, [CAPS_HEADER]: CAPS };
+    response = await httpClient.get(url, { headers, timeout: 5000 });
   } catch (err) {
     const status = axios.isAxiosError(err) ? err.response?.status : undefined;
     if (status !== undefined && failMode.REJECT_STATUSES.includes(status)) {
@@ -247,11 +303,12 @@ async function fetchStatus(apiKey: string, baseUrl: string, url: string, agentId
 
   const status = answer.status as string;
   const policyId = answer.policy_id as string | undefined;
-  statusCache.set(statusKey(apiKey, url), status, policyId, startedAt);
+  const idempotencyTools = idempotencyToolsOf(answer);
+  statusCache.set(statusKey(apiKey, url), status, policyId, startedAt, idempotencyTools);
   if ((status === 'soft_block' || status === 'hard_block') && policyId) {
     recordBlockAsync(blockUrl(baseUrl, agentId), apiKey, status, policyId);
   }
-  return { outcome: 'ok', answer };
+  return { outcome: 'ok', answer, idempotencyTools };
 }
 
 /** This run's override. failOpen is a deprecated alias: true = 'open', false = 'closed'. */
@@ -282,10 +339,13 @@ export function localFailMode(
  * init's, else the customer's setting, else 'closed' (block). A missing API key or
  * endpoint throws GovernanceConfigError; use observe() for tracing only.
  * `failOpen` is deprecated (true = 'open', false = 'closed').
+ * Only govern()'s own check (`storeSettings`) keeps the answer's idempotency settings for its run.
  */
 export async function checkAgentStatus(
   agentId: string,
   options: { policyFailMode?: PolicyFailMode; failOpen?: boolean } = {},
+  /** @internal Only govern() passes true. */
+  storeSettings = false,
 ): Promise<void> {
   const override = localFailMode(options.failOpen, options.policyFailMode, 'checkAgentStatus');
   const { apiKey, endpoint: tracesEndpoint } = resolveClientCredentials();
@@ -317,6 +377,7 @@ export async function checkAgentStatus(
   if (cached) {
     // A cached status is not a new answer: it does not renew the fail mode.
     handleStatus(cached.status, agentId);
+    if (storeSettings) storeIdempotencyTools(cached.idempotencyTools);
     return;
   }
 
@@ -351,4 +412,5 @@ export async function checkAgentStatus(
     );
   }
   handleStatus(result.answer.status as string, agentId);
+  if (storeSettings) storeIdempotencyTools(result.idempotencyTools);
 }

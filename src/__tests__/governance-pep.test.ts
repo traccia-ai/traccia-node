@@ -1,6 +1,11 @@
-import axios from 'axios';
+import { createHmac } from 'crypto';
+import axios, { AxiosInstance } from 'axios';
 import { shouldSkipHttp } from '../instrumentation/http-skip';
-import { AgentBlockedError, ApprovalPending, GovernanceConfigError, pendingToolResult } from '../governance/policy';
+import { IDEMPOTENCY_SPEC, observe, ObserveOptions, resolveIdempotency } from '../instrumentation/decorator';
+import { govern, GovernOptions } from '../governance/govern';
+import * as policy from '../governance/policy';
+import { coerceKeyTypes, DefiniteFailure, deriveKey, idempotencyKey, Unkeyable } from '../governance/idempotency';
+import { AgentBlockedError, ApprovalPending, GovernanceConfigError, IdempotencyRepeatError, pendingToolResult } from '../governance/policy';
 import {
   checkPolicy,
   enforceLlmCall,
@@ -16,8 +21,9 @@ import {
   _asOtelHexForTests,
   _setPepHttpClientForTests,
   _resetPepStateForTests,
+  _setInFlightClockForTests,
 } from '../governance/pep';
-import { runIdentity } from '../config/runtime-config';
+import { getAgentId, pepEnabled, pepFailMode, runIdentity } from '../config/runtime-config';
 import { clearClientConfig, setClientConfig } from '../config/client-config';
 import * as spanContext from '../context/context';
 
@@ -310,7 +316,7 @@ describe('governance pep', () => {
     });
   });
 
-  it('blocks by default when the check fails (TRC-342)', async () => {
+  it('blocks by default when the check fails', async () => {
     const client = axios.create();
     jest.spyOn(client, 'post').mockRejectedValue(new Error('timeout'));
     _setPepHttpClientForTests(client);
@@ -654,6 +660,614 @@ describe('AgentBlockedError extras', () => {
         const out = await enforceToolCall('search', { q: 'x' });
         expect(out?.id).toBe('dec-ok');
       });
+    });
+  });
+});
+
+
+// Idempotent tool lifecycle (check -> run -> settle), mirroring the Python SDK's tests/test_governance_pep.py.
+
+const IDEM_TOKEN = '6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d';
+// Python: derive_key('a1', 'issue_refund', {'order_id': 'o1', 'amount': '5'})
+const PY_REFUND_KEY = 'idk1_33a9929e50ce1c04b5aa3a93c782d9168a1478f91c126ec4c1ef988879c5c3fe';
+// Python: HMAC-SHA256('test-key', PY_REFUND_KEY)
+const PY_REFUND_FALLBACK_KEY = 'idk1_5719b8838a8559e7f35c099b72784056c52c4fc7cd82db008614b9d68c7421f3';
+const DOWNSTREAM = 'idk1_' + 'b'.repeat(64);
+const OBLIGATION = { key: 'idk1_' + '0'.repeat(64), token: IDEM_TOKEN, window_s: 60 };
+
+/** What the dashboard adds when a Block idempotency policy's own deny stopped the call. */
+function idemDenied(reasons: string[]): Record<string, string> {
+  const reason = reasons.find((r) => r.startsWith('idempotency_') && !r.includes('unkeyable'));
+  return reason ? { idempotency_denied: reason } : {};
+}
+
+/** The downstream key with no per-attempt key: the call key keyed by the test API key. */
+function keyed(callKey: string): string {
+  return 'idk1_' + createHmac('sha256', 'test-key').update(callKey).digest('hex');
+}
+
+type Reply = { status: number; data?: unknown };
+
+function httpError(status: number, data?: unknown): Error {
+  return Object.assign(new Error(`Request failed with status code ${status}`), {
+    isAxiosError: true,
+    response: { status, data },
+  });
+}
+
+function denyReply(reasons: string[], obligations: Record<string, unknown> = idemDenied(reasons)): Reply {
+  return { status: 200, data: { id: 'dec-deny', effect: 'deny', would_have: false, reasons, obligations } };
+}
+
+/** Checks answer with an idempotency reservation; settles are recorded and answered (a non-2xx rejects). */
+class IdemServer {
+  checks: Array<Record<string, any>> = [];
+  settles: Array<Record<string, any>> = [];
+  check?: Reply | Error; // the answer to every check
+  checkScript: Reply[] = []; // answers for the next checks, before the normal reservation
+  settleScript: Array<Reply | Error> = []; // answers for the next settles, before { ok: true }
+  downstreamKey?: unknown; // the per-attempt key the dashboard hands back
+  obligations?: Record<string, unknown>; // replaces the reservation's obligations
+
+  client(): AxiosInstance {
+    return {
+      post: async (url: string, body: Record<string, any>) => {
+        if (url.endsWith('/check')) {
+          this.checks.push(body);
+          if (this.check instanceof Error) throw this.check;
+          if (this.check) return this.check;
+          if (this.checkScript.length) return this.checkScript.shift()!;
+          const obligations: Record<string, unknown> = {};
+          const idem = body.context?.idempotency || {};
+          if (idem.key) obligations.idempotency = { key: idem.key, token: IDEM_TOKEN, window_s: 3600 };
+          if (this.downstreamKey !== undefined) obligations.idempotency_downstream_key = this.downstreamKey;
+          return { status: 200, data: { id: 'dec-idem', effect: 'allow', would_have: false, reasons: [], obligations: this.obligations ?? obligations } };
+        }
+        this.settles.push(body);
+        const reply = this.settleScript.shift() ?? { status: 200, data: { ok: true } };
+        if (reply instanceof Error) throw reply;
+        if (reply.status < 200 || reply.status >= 300) throw httpError(reply.status, reply.data);
+        return { status: reply.status, data: reply.data };
+      },
+    } as unknown as AxiosInstance;
+  }
+
+  /** The client, with each body serialized first, as axios does. */
+  wireClient(): AxiosInstance {
+    const inner = this.client();
+    return {
+      post: (url: string, body: unknown) => inner.post(url, JSON.parse(JSON.stringify(body))),
+    } as unknown as AxiosInstance;
+  }
+
+  outcomes(): string[] {
+    return this.settles.map((s) => s.idempotency.outcome);
+  }
+}
+
+/** A governed idempotent tool; `pep: false` wraps it with observe() for a run with checks off. */
+function idemTool<A extends unknown[], R>(
+  name: string,
+  fn: (this: any, ...args: A) => R,
+  opts: Partial<GovernOptions> = {},
+  pep = true,
+): (this: any, ...args: A) => Promise<Awaited<R>> {
+  const options: GovernOptions = { name, asType: 'tool', idempotent: true, ...opts };
+  if (pep) return govern(options)(fn);
+  const spec = resolveIdempotency(fn, options);
+  return observe({ name, asType: 'tool', [IDEMPOTENCY_SPEC]: spec } as ObserveOptions)(fn);
+}
+
+function currentSpanAttributes(): Record<string, unknown> {
+  return spanContext.getCurrentSpan()!.attributes as Record<string, unknown>;
+}
+
+/** In-flight waits on a fake clock: sleeping only advances it, and jitter is off. */
+function fakeClock(): { slept: number[] } {
+  const clock = { now: 0, slept: [] as number[] };
+  _setInFlightClockForTests(
+    () => clock.now,
+    async (ms: number) => {
+      clock.slept.push(ms);
+      clock.now += ms;
+    },
+  );
+  return clock;
+}
+
+describe('idempotent tools', () => {
+  let server: IdemServer;
+  let warn: jest.SpyInstance;
+  const on = { agentId: 'a1', pepEnabled: true };
+  const off = { agentId: 'a1', pepEnabled: false };
+
+  beforeEach(() => {
+    jest.spyOn(spanContext, 'getCurrentSpan').mockRestore(); // earlier tests fake the span
+    _resetPepStateForTests();
+    server = new IdemServer();
+    _setPepHttpClientForTests(server.client());
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => warn.mockRestore());
+
+  describe('lifecycle', () => {
+    it('checks, binds the downstream key across awaits, and commits', async () => {
+      const seen: { key?: string; attrs?: Record<string, unknown> } = {};
+      const sendEmail = idemTool(
+        'send_email',
+        async (_args: { to: string; body: string }) => {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          seen.key = idempotencyKey();
+          seen.attrs = currentSpanAttributes();
+          return { sent: true };
+        },
+        { keyFields: ['to'] },
+      );
+      await runIdentity(on, async () => {
+        expect(await sendEmail({ to: 'x@y.z', body: 'hello' })).toEqual({ sent: true });
+      });
+      expect(server.checks).toHaveLength(1);
+      const [check] = server.checks;
+      expect(check.action).toEqual({ type: 'tool_call', name: 'send_email', idempotent: true });
+      const key = check.context.idempotency.key;
+      expect(key).toBe(deriveKey('a1', 'send_email', { to: 'x@y.z' }));
+      expect(seen.key).toBe(keyed(key));
+      expect(server.settles).toHaveLength(1);
+      const [settle] = server.settles;
+      // settles name the call key; the tool got the keyed one
+      expect(settle.idempotency).toEqual({ key, token: IDEM_TOKEN, window_s: 3600, outcome: 'commit' });
+      expect(settle.release).toBe(false);
+      expect(settle).not.toHaveProperty('reserved_usd');
+      expect(JSON.stringify(settle)).not.toContain('hello');
+      expect(seen.attrs!['traccia.idempotency.key']).toBeUndefined(); // the call key never goes on a span
+      expect(seen.attrs!['traccia.idempotency.downstream_key']).toBe(keyed(key));
+    });
+
+    it('with the PEP disabled, binds the Python SDK fallback key without a check or settle', async () => {
+      const refund = idemTool('issue_refund', (_args: { order_id: string; amount: string }) => idempotencyKey(), {}, false);
+      const key = await runIdentity(off, () => refund({ order_id: 'o1', amount: '5' }));
+      expect(key).toBe(PY_REFUND_FALLBACK_KEY);
+      expect(key).toBe(keyed(PY_REFUND_KEY));
+      expect(server.checks).toEqual([]);
+      expect(server.settles).toEqual([]);
+    });
+
+    test.each<[string, (s: IdemServer) => void]>([
+      ['the dashboard is unreachable, even with the fail mode open', (s) => { s.check = new Error('connect ECONNREFUSED'); }],
+      ['the dashboard says it could not assign the downstream key', (s) => { s.obligations = { idempotency_downstream_key_unknown: true }; }],
+    ])('blocks when %s', async (_label, setup) => {
+      setup(server);
+      const ran: string[] = [];
+      const sendEmail = idemTool('send_email', (args: { to: string }) => {
+        ran.push(args.to);
+      });
+      const call = runIdentity({ ...on, pepFailMode: 'open' }, () => sendEmail({ to: 'x@y.z' }));
+      await expect(call).rejects.toBeInstanceOf(AgentBlockedError);
+      await expect(call).rejects.toMatchObject({ reasons: expect.arrayContaining(['idempotency_downstream_key_unknown']) });
+      expect(ran).toEqual([]);
+      expect(server.checks).toHaveLength(1);
+      expect(server.settles).toEqual([]);
+    });
+  });
+
+  describe('settleByOutcome', () => {
+    class ProviderUnavailable extends Error {}
+    // [label, options, sync throw?, error, outcome]
+    test.each<[string, Partial<GovernOptions>, boolean, unknown, string]>([
+      ['a sync DefiniteFailure releases', {}, true, new DefiniteFailure('card declined'), 'release'],
+      ['any other error is unconfirmed', {}, false, Object.assign(new Error('declined'), { status: 402 }), 'unconfirmed'],
+      ['an error releaseOn accepts releases',
+        { releaseOn: (e: unknown) => e instanceof ProviderUnavailable }, false, new ProviderUnavailable('rejected'), 'release'],
+      ['an error unconfirmedOn accepts is unconfirmed',
+        { unconfirmedOn: (e: unknown) => e instanceof ProviderUnavailable }, false, new ProviderUnavailable('503 after sending'), 'unconfirmed'],
+      ['an unconfirmed error with releaseUnconfirmed is abandoned', { releaseUnconfirmed: true }, false, new Error('timeout'), 'abandon'],
+      ['an unconfirmedOn hook that throws counts as unconfirmed',
+        { unconfirmedOn: (e: unknown) => (e as { response: { status: number } }).response.status === 504 }, false, new Error('card_declined'), 'unconfirmed'],
+    ])('%s, and the tool error is rethrown', async (_label, opts, sync, error, outcome) => {
+      const charge = idemTool(
+        'charge',
+        sync
+          ? (_args: { amount: number }) => { throw error; }
+          : async (_args: { amount: number }) => { await Promise.resolve(); throw error; },
+        opts,
+      );
+      await runIdentity(on, async () => {
+        await expect(charge({ amount: 10 })).rejects.toBe(error);
+      });
+      expect(server.outcomes()).toEqual([outcome]);
+      expect(server.settles[0].release).toBe(true); // not a commit: no USD is charged
+    });
+
+    test.each([
+      ["an inner tool's DefiniteFailure holds the outer tool", false, ['release', 'unconfirmed']],
+      ["the outer tool's own DefiniteFailure releases it", true, ['release', 'release']],
+    ])('%s', async (_label, wrapOwn, outcomes) => {
+      const reserveStock = idemTool('reserve_stock', async (_args: { order: string }) => {
+        throw new DefiniteFailure('out of stock');
+      });
+      const checkout = idemTool('checkout', async (args: { order: string }) => {
+        try {
+          await reserveStock(args);
+        } catch (err) {
+          throw wrapOwn ? new DefiniteFailure('nothing charged', { cause: err }) : err;
+        }
+      });
+      await runIdentity(on, async () => {
+        await expect(checkout({ order: 'o1' })).rejects.toBeInstanceOf(DefiniteFailure);
+      });
+      expect(server.outcomes()).toEqual(outcomes);
+    });
+
+    it('refuses a returned generator and never commits it', async () => {
+      const sendBatch = idemTool('send_batch', (args: { batch: string[] }) => (function* () { yield* args.batch; })());
+      await runIdentity(on, async () => {
+        await expect(sendBatch({ batch: ['a'] })).rejects.toThrow('cannot return generators');
+      });
+      expect(server.outcomes()).toEqual(['unconfirmed']);
+    });
+  });
+
+  describe('settle replies', () => {
+    const down = () => new Error('settle down'); // no answer: tried once more
+    // [label, settle answers, tool throws?, settles sent, stamped settle_failed?]
+    test.each<[string, Array<Reply | Error>, boolean, number, boolean]>([
+      ['ok true', [], false, 1, false],
+      ['a 409, lost without a retry', [{ status: 409, data: { detail: 'bad token' } }], false, 1, true],
+      ['ok false, lost without a retry', [{ status: 200, data: { ok: false } }], false, 1, true],
+      ['a 503, then ok', [{ status: 503 }], false, 2, false],
+      ['no answer twice, which never masks the tool error', [down(), down()], true, 2, true],
+    ])('a settle answered with %s', async (_label, script, throws, sent, stamped) => {
+      server.settleScript = script;
+      const boom = new TypeError('boom');
+      let attrs: Record<string, unknown> = {};
+      const sendEmail = idemTool('send_email', (_args: { to: string }) => {
+        attrs = currentSpanAttributes();
+        if (throws) throw boom;
+        return 'ok';
+      });
+      const result = runIdentity(on, () => sendEmail({ to: 'x@y.z' }));
+      if (throws) await expect(result).rejects.toBe(boom);
+      else await expect(result).resolves.toBe('ok');
+      expect(server.outcomes()).toEqual(Array(sent).fill(throws ? 'unconfirmed' : 'commit'));
+      expect(attrs['traccia.idempotency.settle_failed']).toBe(stamped ? true : undefined);
+    });
+
+    const NO_USAGE = { model: undefined, vendor: undefined, input_tokens: undefined, output_tokens: undefined };
+    // [label, decision, options, the post rejects?, bodies sent]
+    test.each<[string, Record<string, unknown>, Parameters<typeof settlePolicy>[1], boolean, Array<Record<string, unknown>>]>([
+      ['an LLM release, once and without idempotency', { obligations: { reserved_usd: 0.25 } }, { release: true }, true,
+        [{ agent_id: 'support', trace_id: undefined, reserved_usd: 0.25, actual_usd: undefined, release: true, ...NO_USAGE }]],
+      ['an idempotency release that also reserved USD', { obligations: { idempotency: OBLIGATION, reserved_usd: 0.5 } }, { release: true }, false,
+        [{ agent_id: 'support', trace_id: undefined, reserved_usd: 0.5, actual_usd: undefined, release: true, ...NO_USAGE, idempotency: { ...OBLIGATION, outcome: 'release' } }]],
+    ])('settlePolicy sends %s', async (_label, decision, opts, rejects, bodies) => {
+      const post = jest.fn(async () => {
+        if (rejects) throw new Error('down');
+        return { status: 200, data: { ok: true } };
+      });
+      _setPepHttpClientForTests({ post } as unknown as AxiosInstance);
+      await runIdentity({ agentId: 'support', pepEnabled: true }, () => settlePolicy(decision, opts));
+      expect(post.mock.calls.map((call) => (call as unknown[])[1])).toStrictEqual(bodies);
+    });
+  });
+
+  describe('definitionValidation', () => {
+    const fn = async (_args: { order_id: string }) => undefined;
+    function* gen() {
+      yield 1;
+    }
+    type Decorate = (target: unknown, ...rest: unknown[]) => unknown;
+    const id = { name: 'r', asType: 'tool' as const, idempotent: true };
+
+    // [label, options, wrap (default: a function), the error it throws or null]
+    test.each<[string, GovernOptions, ((d: Decorate) => unknown) | null, [ErrorConstructor | TypeErrorConstructor, string] | null]>([
+      ['keyFields without idempotent', { asType: 'tool', keyFields: ['to'] }, null, [Error, 'keyFields requires idempotent: true']],
+      ['an unconfirmedOn that is not a function', { ...id, unconfirmedOn: 'x' as never }, null, [TypeError, 'unconfirmedOn must be a function']],
+      ['an async releaseOn', { ...id, releaseOn: (async () => true) as never }, null, [TypeError, 'not a promise']],
+      ['both unconfirmedOn and releaseUnconfirmed', { ...id, unconfirmedOn: () => true, releaseUnconfirmed: true }, null, [Error, 'not both']],
+      ['an unknown idempotencyScope', { ...id, idempotencyScope: 'org' as never }, null, [Error, 'idempotencyScope']],
+      ['an async keyExtra', { ...id, keyExtra: async () => 'acct' }, null, [TypeError, 'not a promise']],
+      ['a keyTypes kind that is not a type', { ...id, keyTypes: { a: 'text' as never } }, null, [Error, 'keyTypes']],
+      ['keyFields of numbers', { ...id, keyFields: [1] as never }, null, [Error, 'keyFields must be an array of field names']],
+      ['an inFlightWaitMs string', { ...id, inFlightWaitMs: '300' as never }, null, [TypeError, 'inFlightWaitMs']],
+      ['an idempotent span decorated the TC39 way', { name: 'r', asType: 'span', idempotent: true },
+        (d) => d(function () { return 1; }, { kind: 'method', name: 'r' }), [Error, "idempotent requires asType 'tool'"]],
+      ['a generator', id, (d) => d(gen), [TypeError, 'cannot be generators']],
+      ['an unnamed tool', { asType: 'tool', idempotent: true }, null, [Error, 'need a name']],
+      ['a target that is not a function', id, (d) => d(42), [TypeError, 'could not wrap this target']],
+      ['a single keyFields string', { ...id, keyFields: 'to' as never }, null, null],
+    ])('%s', (_label, opts, wrap, expected) => {
+      const define = () => (wrap ?? ((d: Decorate) => d(fn)))(govern(opts) as unknown as Decorate);
+      if (expected === null) {
+        expect(define).not.toThrow();
+        return;
+      }
+      expect(define).toThrow(expected[1]);
+      expect(define).toThrow(expected[0]);
+    });
+  });
+
+  describe('keyingThroughTheDecorator', () => {
+    const K = (args: Record<string, unknown>) => deriveKey('a1', 't', args);
+    const noop = async () => undefined;
+    class RuntimeContext { registry = new Map(); }
+    class Mastra { agents = {}; }
+    const typed = { order_id: '123', amount: 10.5, refund_all: true };
+    const keyTypes = { order_id: 'string', amount: 'number', refund_all: 'boolean' } as const;
+    type Sent = string | { unkeyable: string };
+    const unkeyable = (reason: string): Sent => ({ unkeyable: reason });
+
+    // [label, options, the calls' arguments, what each call is keyed as]
+    test.each<[string, Partial<GovernOptions>, () => unknown[][], Sent[]]>([
+      ['no arguments', {}, () => [[]], [K({})]],
+      ['the first object only, whatever a framework passes after it', {},
+        () => [[{ order_id: 'o1' }], [{ order_id: 'o1' }, { toolCallId: 'c1', abortSignal: new AbortController().signal }]],
+        Array(2).fill(K({ order_id: 'o1' }))],
+      ['a first argument that is not an object, whatever follows', {},
+        () => [['order_1', { toolCall: { id: 'A' } }], ['order_1']], Array(2).fill(K({ args: ['order_1'] }))],
+      ['positional data arguments after one that is not an object, up to the first object', {},
+        () => [['A', 10], ['A', 5000], ['A', 10, { toolCallId: 'x' }, 7], ['A', null, true]],
+        [K({ args: ['A', 10] }), K({ args: ['A', 5000] }), K({ args: ['A', 10] }), K({ args: ['A', null, true] })]],
+      ['an MCP request extra (a tool with no input schema), like no argument', {},
+        () => [[{ signal: new AbortController().signal, sessionId: 's1', requestId: 1, sendNotification: noop }]], [K({})]],
+      ["a Mastra tool by its context", {},
+        () => [[{ context: { order_id: 'o_1' }, runtimeContext: new RuntimeContext(), mastra: new Mastra(), threadId: 't1' }]], [K({ order_id: 'o_1' })]],
+      ['drifting argument types alike with keyTypes', { keyTypes },
+        () => [[typed], [{ order_id: 123, amount: '10.50', refund_all: 'TRUE' }]], Array(2).fill(K(coerceKeyTypes(typed, keyTypes)))],
+      ['an unkeyable argument: unkeyable, with its reason', {}, () => [[{ client: new Map(), to: 'x@y.z' }]], [unkeyable('client is Map')]],
+      ['keyFields with a string argument: unkeyable', { keyFields: ['to'] }, () => [['x@y.z']], [unkeyable('keyFields needs an object as the first argument')]],
+      // only the error's type goes on the wire, never its message
+      ['a throwing keyExtra: unkeyable by its type',
+        { keyExtra: () => { throw new RangeError('secret-tenant-id'); } }, () => [[{ order_id: 'o1' }]], [unkeyable('RangeError while computing keyExtra')]],
+    ])('keys %s', async (_label, opts, calls, expected) => {
+      let ran = 0;
+      const tool = idemTool('t', (..._args: unknown[]) => {
+        ran += 1;
+        return idempotencyKey(); // throws the Unkeyable for an unkeyable call
+      }, opts);
+      const results: unknown[] = [];
+      await runIdentity(on, async () => {
+        for (const args of calls()) results.push(await tool(...args).catch((e: unknown) => e));
+      });
+      expect(ran).toBe(expected.length); // an unkeyable call still runs
+      expect(server.checks.map((c) => c.context.idempotency)).toEqual(
+        expected.map((e) => ({ ...(typeof e === 'string' ? { key: e, fallback_key: keyed(e) } : e), source: 'code', in_code: true })),
+      );
+      results.forEach((result, i) => {
+        const e = expected[i];
+        if (typeof e === 'string') {
+          expect(result).toBe(keyed(e));
+        } else {
+          expect(result).toBeInstanceOf(Unkeyable);
+          expect((result as Error).message).toBe(e.unkeyable);
+        }
+      });
+      // nothing was reserved for an unkeyable call, so nothing is settled
+      expect(server.settles).toHaveLength(expected.filter((e) => typeof e === 'string').length);
+    });
+  });
+
+  describe('downstream key', () => {
+    test.each([
+      ['a valid per-attempt key is passed downstream', DOWNSTREAM, DOWNSTREAM],
+      ['a malformed key falls back to the keyed call key', 'idk1_short', undefined],
+    ])('%s', async (_label, fromCheck, expected) => {
+      let key: string | undefined;
+      const charge = idemTool('charge', async (_args: { amount: number }) => {
+        key = idempotencyKey();
+      });
+      server.downstreamKey = fromCheck;
+      await runIdentity(on, () => charge({ amount: 10 }));
+      const callKey = server.checks[0].context.idempotency.key;
+      expect(key).toBe(expected ?? keyed(callKey));
+      expect(server.settles[0].idempotency.key).toBe(callKey); // settles still name the call key
+    });
+  });
+
+  describe('denials', () => {
+    // [label, check reasons, obligations, the IdempotencyRepeatError or null for a plain AgentBlockedError]
+    test.each<[string, string[], Record<string, unknown> | undefined, { reason: string; alreadyDone: boolean } | null]>([
+      ['a repeat says the call was already done', ['idempotency_repeat'], undefined, { reason: 'idempotency_repeat', alreadyDone: true }],
+      ['an unconfirmed call is not known to be done', ['idempotency_unconfirmed'], undefined, { reason: 'idempotency_unconfirmed', alreadyDone: false }],
+      // an Observe policy's idempotency reason beside another policy's Block: no idempotency_denied
+      ['an observed repeat beside another policy blocks plainly', ['Spend cap exceeded', 'idempotency_repeat'], {}, null],
+    ])('%s', async (_label, reasons, obligations, repeat) => {
+      server.check = denyReply(reasons, obligations);
+      let ran = false;
+      const charge = idemTool('charge', (_args: { amount: number }) => {
+        ran = true;
+      });
+      const error = await Promise.resolve(runIdentity(on, () => charge({ amount: 10 }))).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AgentBlockedError);
+      if (repeat) expect(error).toMatchObject({ name: 'IdempotencyRepeatError', ...repeat });
+      else expect(error).not.toBeInstanceOf(IdempotencyRepeatError);
+      expect(ran).toBe(false);
+      expect(server.settles).toEqual([]);
+    });
+  });
+
+  describe('inFlight', () => {
+    let clock: { slept: number[] };
+    beforeEach(() => {
+      clock = fakeClock();
+    });
+    const IN_FLIGHT = denyReply(['idempotency_in_flight']);
+    // [label, check answers before the reservation, inFlightWaitMs, sleeps, the repeat error or null when it ran]
+    test.each<[string, Reply[], number | undefined, number[], { reason: string; alreadyDone: boolean } | null]>([
+      ['the first call failed: waits, then runs', [IN_FLIGHT, IN_FLIGHT], undefined, [500, 1000], null],
+      ['the first call succeeded: waits, then repeats', [IN_FLIGHT, denyReply(['idempotency_repeat'])], undefined, [500], { reason: 'idempotency_repeat', alreadyDone: true }],
+      ['still in flight: gives up after inFlightWaitMs', Array(50).fill(IN_FLIGHT), 5000, [500, 1000, 2000], { reason: 'idempotency_in_flight', alreadyDone: false }],
+    ])('%s', async (_label, script, inFlightWaitMs, slept, repeat) => {
+      server.checkScript = [...script];
+      const ran: number[] = [];
+      const charge = idemTool('charge', (args: { amount: number }) => {
+        ran.push(args.amount);
+        return 'charged';
+      }, inFlightWaitMs === undefined ? {} : { inFlightWaitMs });
+      const result = await Promise.resolve(runIdentity(on, () => charge({ amount: 10 }))).catch((e: unknown) => e);
+      expect(clock.slept).toEqual(slept);
+      // each re-check is flagged, so the server does not count it as another call
+      expect(server.checks.map((c) => c.context.idempotency.recheck)).toEqual([undefined, ...slept.map(() => true)]);
+      if (repeat) {
+        expect(result).toMatchObject(repeat);
+        expect(ran).toEqual([]);
+      } else {
+        expect(result).toBe('charged');
+        expect(server.outcomes()).toEqual(['commit']);
+      }
+    });
+
+    it('fails at once, without waiting, when a tool calls itself with the same key under Block', async () => {
+      const key = deriveKey('a1', 'refund', { order_id: 'o1' });
+      server.checkScript = [
+        { status: 200, data: { id: 'd1', effect: 'allow', would_have: false, reasons: [], obligations: { idempotency: { key, token: IDEM_TOKEN, window_s: 3600 } } } },
+        IN_FLIGHT,
+      ];
+      // eslint-disable-next-line prefer-const
+      let refund: (args: { order_id: string; depth?: number }) => Promise<string>;
+      refund = idemTool(
+        'refund',
+        async (args: { order_id: string; depth?: number }) => ((args.depth ?? 0) === 0 ? refund({ order_id: args.order_id, depth: 1 }) : 'inner'),
+        { keyFields: ['order_id'], inFlightWaitMs: 30000 },
+      );
+      const err = await Promise.resolve(runIdentity(on, () => refund({ order_id: 'o1' }))).catch((e: unknown) => e);
+      expect((err as IdempotencyRepeatError).reason).toBe('idempotency_in_flight');
+      expect(clock.slept).toEqual([]); // no wait on its own reservation
+    });
+  });
+
+  describe('arguments JSON cannot encode', () => {
+    const closed = { ...on, pepFailMode: 'closed' as const };
+
+    beforeEach(() => _setPepHttpClientForTests(server.wireClient()));
+
+    it('runs a tool given a bigint, or a circular client excluded by keyFields, and posts the check', async () => {
+      class SmtpClient {
+        self: SmtpClient = this;
+        token = 'sk_live_secret';
+      }
+      const charge = idemTool('charge', async (_args: { n: bigint }) => idempotencyKey());
+      const sendEmail = idemTool('send_email', async (_args: { to: string; client: SmtpClient }) => idempotencyKey(), { keyFields: ['to'] });
+      expect(await runIdentity(closed, () => charge({ n: 5n }))).toBe(keyed(deriveKey('a1', 'charge', { n: 5n })));
+      const key = await runIdentity(closed, () => sendEmail({ to: 'x@y.z', client: new SmtpClient() }));
+      expect(key).toBe(keyed(deriveKey('a1', 'send_email', { to: 'x@y.z' })));
+      expect(server.checks.map((c) => c.context.input)).toEqual([{ n: '5' }, { to: 'x@y.z', client: '<SmtpClient>' }]);
+      expect(JSON.stringify(server.checks)).not.toContain('sk_live');
+    });
+  });
+
+  describe('governed tools', () => {
+    let status: jest.SpyInstance;
+    let savedAgent: string | undefined;
+    beforeEach(() => {
+      status = jest.spyOn(policy, 'checkAgentStatus').mockResolvedValue(undefined);
+      savedAgent = process.env.TRACCIA_AGENT_ID;
+      process.env.TRACCIA_AGENT_ID = 'a1'; // the agent a run outside any other runs as
+    });
+    afterEach(() => {
+      status.mockRestore();
+      if (savedAgent === undefined) delete process.env.TRACCIA_AGENT_ID;
+      else process.env.TRACCIA_AGENT_ID = savedAgent;
+    });
+
+    /** What a tool sees of the run it is called in. */
+    const seenRun = () => ({ pep: pepEnabled(), agent: getAgentId() ?? process.env.TRACCIA_AGENT_ID, mode: pepFailMode() });
+    type Seen = ReturnType<typeof seenRun> & { key: string };
+    const runOf = ({ pep, agent, mode }: Seen) => ({ pep, agent, mode });
+    const statusCalls = () => status.mock.calls.map((call) => call[0]);
+    const body = async () => {
+      await Promise.resolve();
+      return { ...seenRun(), key: idempotencyKey() };
+    };
+    const refundTool = (opts: Partial<GovernOptions> = {}) =>
+      govern({ name: 'refund', asType: 'tool', idempotent: true, ...opts })(body) as (args: { order_id: string }) => Promise<Seen>;
+
+    it('gives an idempotent tool called outside any run its key, as a run of its own', async () => {
+      const refund = refundTool();
+      const seen = await refund({ order_id: 'o1' });
+      const callKey = deriveKey('a1', 'refund', { order_id: 'o1' });
+      expect(seen.key).toBe(keyed(callKey));
+      expect(runOf(seen)).toEqual({ pep: true, agent: 'a1', mode: undefined });
+      expect(server.checks.map((c) => c.context.idempotency.key)).toEqual([callKey]);
+      expect(server.outcomes()).toEqual(['commit']);
+      expect(statusCalls()).toEqual(['a1']);
+      expect(pepEnabled()).toBe(false); // the run ended with the call
+    });
+
+    it('a tool inside a governed run joins it: no status check of its own', async () => {
+      const refund = refundTool();
+      const run = govern({ agentId: 'agent-a', policyFailMode: 'open' })(
+        async () => [await refund({ order_id: 'o1' }), await refund({ order_id: 'o2' })],
+      );
+      const seen: Seen[] = await run();
+      expect(statusCalls()).toEqual(['agent-a']);
+      expect(seen.map(runOf)).toEqual(Array(2).fill({ pep: true, agent: 'agent-a', mode: 'open' }));
+      expect(seen[0].key).toBe(keyed(deriveKey('agent-a', 'refund', { order_id: 'o1' })));
+      expect(server.outcomes()).toEqual(['commit', 'commit']);
+    });
+
+    // [label, the tool's own override, its status call, what the tool sees]
+    test.each<[string, Partial<GovernOptions>, unknown[], ReturnType<typeof seenRun>]>([
+      ['agentId', { agentId: 'agent-b' }, ['agent-b', { policyFailMode: undefined }, true], { pep: true, agent: 'agent-b', mode: 'open' }],
+      ['policyFailMode', { policyFailMode: 'closed' }, ['agent-a', { policyFailMode: 'closed' }, true], { pep: true, agent: 'agent-a', mode: 'closed' }],
+    ])('a tool with its own %s inside a governed run is its own run', async (_what, opts, call, run) => {
+      const refund = refundTool(opts);
+      const seen: Seen = await govern({ agentId: 'agent-a', policyFailMode: 'open' })(async () => refund({ order_id: 'o1' }))();
+      expect(status.mock.calls).toEqual([['agent-a', { policyFailMode: 'open' }, true], call]);
+      expect(runOf(seen)).toEqual(run);
+    });
+
+    it('keys a governed tool attached to a class after its definition by its own this', async () => {
+      class Payments {
+        constructor(public accountId: string) {}
+      }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (Payments.prototype as any).refund = govern({
+        name: 'refund',
+        asType: 'tool',
+        idempotent: true,
+        keyExtra(this: Payments) {
+          return { account: this.accountId };
+        },
+      })(function (this: Payments, _args: { order_id: string }) {
+        return `${this.accountId}:${idempotencyKey()}`;
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const refund = (account: string): Promise<string> => (new Payments(account) as any).refund({ order_id: 'o1' });
+      const [a, b] = await govern({ agentId: 'a1' })(async () => [await refund('acct_1'), await refund('acct_2')])();
+      for (const [got, account] of [[a, 'acct_1'], [b, 'acct_2']]) {
+        expect(got).toBe(`${account}:${keyed(deriveKey('a1', 'refund', { order_id: 'o1' }, undefined, { account }))}`);
+      }
+    });
+
+    // What TypeScript 5 emits without experimentalDecorators: decorator(method, context).
+    type Tc39 = (fn: AnyMethod, ctx: { kind: string; name: string }) => AnyMethod;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    type AnyMethod = (this: any, ...args: any[]) => any;
+
+    test.each<[string, GovernOptions]>([
+      ['a plain govern', {}],
+      ['a named span', { name: 'step', asType: 'span' }],
+      ['an override', { agentId: 'agent-b' }],
+    ])('governs a TC39 method under %s, like a legacy one', async (_label, opts) => {
+      const method = function (this: unknown) {
+        return 'r';
+      };
+      const wrapped = (govern(opts) as unknown as Tc39)(method, { kind: 'method', name: 'step' });
+      expect(await wrapped.call({})).toBe('r');
+      expect(statusCalls()).toEqual([opts.agentId ?? 'a1']);
+    });
+
+    it('refuses a TC39 target it cannot govern, rather than leave it ungoverned', () => {
+      expect(() => (govern() as unknown as Tc39)(function () { return 1; }, { kind: 'getter', name: 'x' })).toThrow('not a getter');
+    });
+
+    it('wraps a governed tool decorated the TypeScript 5 (TC39) way', async () => {
+      const method = async function (this: unknown, _args: { order_id: string }) {
+        return idempotencyKey();
+      };
+      const wrapped = (govern({ name: 'refund', asType: 'tool', idempotent: true }) as unknown as Tc39)(method, { kind: 'method', name: 'refund' });
+      expect(await wrapped.call({}, { order_id: 'o1' })).toBe(keyed(deriveKey('a1', 'refund', { order_id: 'o1' })));
+      expect(server.outcomes()).toEqual(['commit']);
     });
   });
 });

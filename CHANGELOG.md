@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- Inside a `govern()` run, a tool the dashboard's Idempotency Required policy lists is idempotent with the dashboard's settings (key fields, scope, key types, retry after an unclear failure), which win over the tool's own; code-only options (`keyExtra`, `releaseOn`, `unconfirmedOn`, `inFlightWaitMs`) are kept. A dashboard key field missing from a call makes it unkeyable (logged once per tool). The status request sends `X-Traccia-Caps: idempotency_tools`
+- A tool marked idempotent in code says so in its check (`in_code`) and span (`tool.idempotent_in_code`), so a policy with no tool list keeps judging it
 - Groq (`groq-sdk`) chat completions are traced. `init()` patches `client.chat.completions.create` for regular and streaming calls; `wrapGroqChatCompletionsCreate()` wraps a client by hand when auto-patching is off. `create()` keeps `.withResponse()` and `.asResponse()`
 - A streamed Groq call's span stays open until the stream is read to the end (recording the full completion and token usage), stopped early (recording the text so far), aborted, or garbage collected. An abort is marked `aborted` and ends the span right away; like an error, it releases the governance reservation if nothing was received yet, and is otherwise charged an estimate of what was received. An abort or error mid-stream keeps the text received so far. Settlement runs as the agent that made the call
 - A Groq stream dropped without being finished (garbage collected) has its request aborted, so Groq stops generating it, and is charged its reservation unless Groq reported usage. A loop stopped with `break` still settles an estimate of what was streamed
@@ -15,9 +17,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The SIGTERM/SIGINT listener `init()` registers stops no Groq call, since the app keeps running after the signal (often draining its own work): it waits up to 10 seconds for calls in flight to finish, which then settle as usual, and settles the ones still open then at their reported usage or reservation without stopping them; their later end records nothing more, and a stream among them is stopped once the app drops it. A call whose policy check is still pending then is waited for up to 1 second more, so its span ends before the tracer is shut down. It also shuts down the tracer provider in use, not the first one `init()` created, and waits for a `stopTracing()` already in progress instead of starting its own shutdown. A provider is shut down once, whichever of them gets there first
 - A second iterator of a Groq stream already being read (another `[Symbol.asyncIterator]()`, `tee()` or `toReadableStream()`), which groq-sdk refuses with a "consumed stream" error, no longer ends the call: the first iterator's outcome is recorded and settled. Neither does closing an iterator or cancelling a `ReadableStream` before any read, which leaves groq-sdk's stream to be read in full; a stream nobody reads is still ended when garbage collected or at shutdown
 
+### Changed
+- **Breaking:** the idempotency options (`idempotent`, `keyFields`, `keyTypes`, `keyExtra`, `idempotencyScope`, `unconfirmedOn`, `releaseOn`, `releaseUnconfirmed`, `inFlightWaitMs`) are taken by `govern({ asType: 'tool', ... })` only; `observe()` throws `TypeError` on them
+- A `govern({ asType: 'tool' })` tool called inside a `govern()` run joins it (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agentId`, `policyFailMode` or `failOpen`
+- `checkAgentStatus()` called by your code no longer changes the dashboard settings of the run it is called in
+
 ### Fixed
 - A governance settle uses the API key, endpoint and agent its policy check used. A call settled during or after `stopTracing()`, which clears the `init()` credentials, is no longer skipped when those were the only credentials
 - The agent enricher prices a span the cost processor left unpriced with the span's `llm.vendor` and cached input tokens, as the cost processor does, so a Groq span is never priced at another provider's rate
+- `observe({ skipArgs })` now keeps the named arguments out of the `function.args` span attribute; it was ignored, so tokens and PII were recorded. A name matches a parameter name read from the function's source (a listed `...rest` drops all it collects) or a top-level key of a plain-object argument. Destructured parameters, nested keys and minified names are not matched
 
 ## [0.1.21] - 2026-11-21
 
