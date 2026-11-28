@@ -1,3 +1,4 @@
+import * as http from 'http';
 import { AgentBlockedError, ApprovalPending } from '../governance/policy';
 import { runIdentity } from '../config/runtime-config';
 import * as pep from '../governance/pep';
@@ -7,6 +8,7 @@ import {
   outboundHttpEnabled,
   patchOutboundFetch,
   setOutboundHttpChecks,
+  sanitizeDestination,
   shouldCheckOutbound,
 } from '../governance/outbound-http';
 
@@ -116,7 +118,7 @@ describe('outbound HTTP policy checks', () => {
     expect(sent.map((s) => s.url)).toEqual(['https://safe.example.com/a', 'https://safe.example.com/b', 'https://other.example.com/c']);
     expect(sent[1].init?.body).toBeUndefined();
     // Credentials are not forwarded to another origin.
-    expect(sent[2].init?.headers).toEqual({ 'X-Ok': '1' });
+    expect(sent[2].init?.headers).toEqual({ 'x-ok': '1' });
   });
 
   it('checks once when the caller handles redirects', async () => {
@@ -167,5 +169,163 @@ describe('outbound HTTP policy checks', () => {
     expect(globalThis.fetch).toBe(patched);
     _unpatchOutboundFetchForTests();
     expect(globalThis.fetch).toBe(original);
+  });
+});
+
+describe('destination sent for the check', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks();
+    setOutboundHttpChecks(true);
+  });
+  afterEach(() => _unpatchOutboundFetchForTests());
+
+  it.each([
+    ['https://user:secret@api.prod.example.com:8443/admin/x?token=abc&sig=1#frag', 'https://api.prod.example.com:8443/admin/x'],
+    ['https://api.prod.example.com/admin?X-Amz-Signature=abc', 'https://api.prod.example.com/admin'],
+    ['http://[2001:db8::1]:8080/p?q=1', 'http://[2001:db8::1]:8080/p'],
+    ['HTTPS://API.Example.COM', 'https://api.example.com/'],
+    ['not a url', ''],
+  ])('sanitizes %s', (url, expected) => {
+    expect(sanitizeDestination(url)).toBe(expected);
+  });
+
+  it('sends only scheme, host, port and path to the policy check', async () => {
+    const seen = checks();
+    const { fn } = fakeFetch({});
+    await governed(() => guardFetch(fn)('https://bob:pw@api.prod.example.com/admin?token=abc#x', { method: 'POST' }));
+    expect(seen).toEqual([['POST', 'https://api.prod.example.com/admin']]);
+  });
+});
+
+type Seen = { method: string; path: string; body: string; headers: Record<string, string | string[] | undefined> };
+
+/** Two local origins: `a` redirects as its path says, `b` is another origin. */
+async function servers(): Promise<{ a: string; b: string; seen: Seen[]; close: () => Promise<void> }> {
+  const seen: Seen[] = [];
+  let bUrl = '';
+  const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    let body = '';
+    req.on('data', (c: Buffer) => {
+      body += c.toString();
+    });
+    req.on('end', () => {
+      seen.push({ method: String(req.method), path: String(req.url), body, headers: req.headers });
+      const m = /^\/redirect\/(\d{3})\/(same|other)/.exec(String(req.url));
+      if (m) {
+        res.writeHead(Number(m[1]), { location: m[2] === 'same' ? '/final' : `${bUrl}/final` });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'x-final': 'yes' });
+      res.end(JSON.stringify({ method: req.method, body }));
+    });
+  };
+  const listen = (s: http.Server) =>
+    new Promise<number>((resolve) => s.listen(0, '127.0.0.1', () => resolve((s.address() as { port: number }).port)));
+  const sa = http.createServer(handler);
+  const sb = http.createServer(handler);
+  const a = `http://127.0.0.1:${await listen(sa)}`;
+  bUrl = `http://localhost:${await listen(sb)}`;
+  return {
+    a,
+    b: bUrl,
+    seen,
+    close: async () => {
+      await Promise.all([sa, sb].map((s) => new Promise<void>((r) => s.close(() => r()))));
+    },
+  };
+}
+
+const g = globalThis as any;
+const describeNative = typeof g.fetch === 'function' && typeof g.Request === 'function' ? describe : describe.skip;
+
+describeNative('redirects with native Request and Response', () => {
+  let env: Awaited<ReturnType<typeof servers>>;
+  const nativeFetch = g.fetch;
+
+  beforeEach(async () => {
+    jest.restoreAllMocks();
+    setOutboundHttpChecks(true);
+    checks();
+    env = await servers();
+  });
+  afterEach(async () => {
+    _unpatchOutboundFetchForTests();
+    await env.close();
+  });
+
+  it('307 replays the method, body and headers of a native Request', async () => {
+    const request = new g.Request(`${env.a}/redirect/307/same`, {
+      method: 'POST',
+      body: 'payload',
+      headers: { 'content-type': 'text/plain', 'x-trace': 't1' },
+    });
+    const response = await governed(() => guardFetch(nativeFetch)(request));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ method: 'POST', body: 'payload' });
+    expect(env.seen.map((s) => [s.method, s.path, s.body])).toEqual([
+      ['POST', '/redirect/307/same', 'payload'],
+      ['POST', '/final', 'payload'],
+    ]);
+    expect(env.seen[1].headers['x-trace']).toBe('t1');
+    expect(env.seen[1].headers['content-type']).toBe('text/plain');
+  });
+
+  it('308 replays a streamed body', async () => {
+    const encoder = new TextEncoder();
+    const stream = new g.ReadableStream({
+      start(controller: any) {
+        controller.enqueue(encoder.encode('chunk-1,'));
+        controller.enqueue(encoder.encode('chunk-2'));
+        controller.close();
+      },
+    });
+    const response = await governed(() =>
+      guardFetch(nativeFetch)(`${env.a}/redirect/308/same`, { method: 'PUT', body: stream, duplex: 'half' }),
+    );
+    expect(await response.json()).toEqual({ method: 'PUT', body: 'chunk-1,chunk-2' });
+    expect(env.seen.map((s) => s.body)).toEqual(['chunk-1,chunk-2', 'chunk-1,chunk-2']);
+  });
+
+  it('302 after a POST continues as GET without a body or body headers', async () => {
+    const request = new g.Request(`${env.a}/redirect/302/same`, {
+      method: 'POST',
+      body: 'payload',
+      headers: { 'content-type': 'text/plain', 'x-trace': 't1' },
+    });
+    const response = await governed(() => guardFetch(nativeFetch)(request));
+    expect(await response.json()).toEqual({ method: 'GET', body: '' });
+    expect(env.seen[1].headers['content-type']).toBeUndefined();
+    expect(env.seen[1].headers['x-trace']).toBe('t1');
+  });
+
+  it('drops credentials on a cross-origin redirect and keeps them on the same origin', async () => {
+    const headers = { authorization: 'Bearer s', cookie: 'sid=1', 'x-ok': '1' };
+    await governed(() => guardFetch(nativeFetch)(new g.Request(`${env.a}/redirect/307/same`, { headers })));
+    expect(env.seen[1].headers.authorization).toBe('Bearer s');
+    expect(env.seen[1].headers.cookie).toBe('sid=1');
+    env.seen.length = 0;
+    await governed(() => guardFetch(nativeFetch)(new g.Request(`${env.a}/redirect/307/other`, { headers })));
+    expect(env.seen[1].headers.authorization).toBeUndefined();
+    expect(env.seen[1].headers.cookie).toBeUndefined();
+    expect(env.seen[1].headers['x-ok']).toBe('1');
+  });
+
+  it('reports the final url and redirected, like a native fetch', async () => {
+    const native = await nativeFetch(`${env.a}/redirect/307/other`);
+    const checked = await governed(() => guardFetch(nativeFetch)(`${env.a}/redirect/307/other`));
+    expect(checked.url).toBe(native.url);
+    expect(checked.redirected).toBe(true);
+    expect(native.redirected).toBe(true);
+    expect(checked.headers.get('x-final')).toBe('yes');
+    const direct = await governed(() => guardFetch(nativeFetch)(`${env.a}/final`));
+    expect(direct.redirected).toBe(false);
+  });
+
+  it('checks each hop by its sanitized destination', async () => {
+    jest.restoreAllMocks();
+    const seen = checks();
+    await governed(() => guardFetch(nativeFetch)(`${env.a}/redirect/307/other?token=secret`));
+    expect(seen.map(([, url]) => url)).toEqual([`${env.a}/redirect/307/other`, `${env.b}/final`]);
   });
 });

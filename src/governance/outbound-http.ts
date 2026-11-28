@@ -14,6 +14,17 @@
  * A request with `redirect: 'manual'` or `'error'` is checked once, as the caller
  * handles redirects. Requests to Traccia itself are never checked. A deny throws
  * AgentBlockedError and a held approval ApprovalPending before anything is sent.
+ *
+ * Redirects follow the fetch spec: the effective request (a Request's method,
+ * headers, body, credentials, signal and other options, with init on top) is
+ * carried to every hop. 307/308 resend the method and body (a stream body is
+ * buffered once so it can be resent); 303, and 301/302 after a POST, continue as
+ * GET without a body or body headers; Authorization, Cookie and
+ * Proxy-Authorization are dropped when the origin changes. The final response
+ * reports the final URL and `redirected: true`, as a native fetch would.
+ *
+ * Only the destination is sent for the check: scheme, host, port and path. User
+ * names, passwords, query strings and fragments never leave the process.
  */
 
 import { resolveClientCredentials } from '../config/client-config';
@@ -63,12 +74,23 @@ export function shouldCheckOutbound(url: string): boolean {
   return !(endpoint && hostOf(endpoint) === host);
 }
 
+/** scheme://host[:port]/path of a URL: no user info, query or fragment. */
+export function sanitizeDestination(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const port = parsed.port ? `:${parsed.port}` : '';
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}${parsed.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
 export async function checkOutboundRequest(method: string, url: string): Promise<void> {
   if (!shouldCheckOutbound(url)) return;
   const upper = (method || 'GET').toUpperCase();
   await checkPolicy({
     action: { type: 'http_request', name: 'http_request', method: upper },
-    context: { input: { url, method: upper } },
+    context: { input: { url: sanitizeDestination(url), method: upper } },
   });
 }
 
@@ -82,22 +104,104 @@ function describe(input: any, init: AnyInit): { url: string; method: string } {
   return { url: String(input), method: String(init?.method || 'GET') };
 }
 
-function withoutCredentials(headers: unknown): unknown {
-  const drop = new Set(['authorization', 'cookie', 'proxy-authorization']);
-  if (headers && typeof (headers as { forEach?: unknown }).forEach === 'function' && !Array.isArray(headers)) {
-    const out: Record<string, string> = {};
-    (headers as { forEach(cb: (value: string, key: string) => void): void }).forEach((value, key) => {
-      if (!drop.has(key.toLowerCase())) out[key] = value;
-    });
-    return out;
+const CREDENTIAL_HEADERS = ['authorization', 'cookie', 'proxy-authorization'];
+// Request-body-header names (fetch spec): dropped when a redirect turns the request into a GET.
+const BODY_HEADERS = ['content-type', 'content-length', 'content-encoding', 'content-language', 'content-location'];
+// RequestInit options a Request carries besides method, headers and body.
+const REQUEST_OPTIONS = ['credentials', 'mode', 'cache', 'referrer', 'referrerPolicy', 'integrity', 'keepalive', 'signal'];
+// A Request reports these when nobody set them: not worth carrying.
+const REQUEST_DEFAULTS: Record<string, unknown> = {
+  credentials: 'same-origin',
+  mode: 'cors',
+  cache: 'default',
+  referrer: 'about:client',
+  referrerPolicy: '',
+  integrity: '',
+  keepalive: false,
+};
+
+function isRequest(input: any): boolean {
+  return Boolean(input && typeof input === 'object' && typeof input.url === 'string' && typeof input.clone === 'function');
+}
+
+/** Headers as a lowercase record, later sources on top (a Request's, then init's). */
+function mergedHeaders(...sources: unknown[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const source of sources) {
+    if (!source) continue;
+    if (typeof (source as { forEach?: unknown }).forEach === 'function' && !Array.isArray(source)) {
+      (source as { forEach(cb: (value: string, key: string) => void): void }).forEach((value, key) => {
+        out[key.toLowerCase()] = value;
+      });
+    } else if (Array.isArray(source)) {
+      for (const pair of source as unknown[][]) out[String(pair[0]).toLowerCase()] = String(pair[1]);
+    } else if (typeof source === 'object') {
+      for (const [key, value] of Object.entries(source as Record<string, unknown>)) {
+        if (value !== undefined) out[key.toLowerCase()] = String(value);
+      }
+    }
   }
-  if (Array.isArray(headers)) {
-    return headers.filter((pair) => !drop.has(String((pair as unknown[])[0]).toLowerCase()));
+  return out;
+}
+
+function withoutHeaders(headers: Record<string, string>, names: string[]): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([key]) => !names.includes(key)));
+}
+
+function isStream(body: any): boolean {
+  return Boolean(
+    body && typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function'),
+  );
+}
+
+/** A body that can be sent more than once: a stream is read into memory once. */
+async function replayableBody(body: any): Promise<any> {
+  if (!isStream(body)) return body;
+  const ResponseCtor = (globalThis as any).Response;
+  if (typeof body.getReader === 'function' && typeof ResponseCtor === 'function') {
+    return new Uint8Array(await new ResponseCtor(body).arrayBuffer());
   }
-  if (headers && typeof headers === 'object') {
-    return Object.fromEntries(Object.entries(headers as Record<string, unknown>).filter(([k]) => !drop.has(k.toLowerCase())));
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of body) {
+    chunks.push(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk));
   }
-  return headers;
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+/** What fetch(input, init) sends, as one RequestInit that can be resent at every hop. */
+async function effectiveRequest(input: any, init: AnyInit, method: string): Promise<Record<string, any>> {
+  const request = isRequest(input) ? input : undefined;
+  const options: Record<string, any> = {};
+  for (const key of REQUEST_OPTIONS) {
+    if (init && key in init) options[key] = init[key];
+    else if (request && request[key] !== undefined && request[key] !== REQUEST_DEFAULTS[key]) options[key] = request[key];
+  }
+  // A Request always has a signal: it is carried, so aborting the original aborts every hop.
+  let body: any;
+  if (init && 'body' in init) body = init.body;
+  else if (request && request.body != null && method !== 'GET' && method !== 'HEAD') {
+    body = new Uint8Array(await request.clone().arrayBuffer());
+  }
+  body = await replayableBody(body);
+  const out: Record<string, any> = { ...options, method, headers: mergedHeaders(request?.headers, init?.headers) };
+  if (body !== undefined && body !== null) out.body = body;
+  return out;
+}
+
+function markRedirected(response: any, url: string): any {
+  try {
+    Object.defineProperty(response, 'url', { value: url, configurable: true });
+    Object.defineProperty(response, 'redirected', { value: true, configurable: true });
+  } catch {
+    /* a frozen or exotic response: leave it as it is */
+  }
+  return response;
 }
 
 /** fetch with a policy check before each hop. */
@@ -114,33 +218,36 @@ export function guardFetch(originalFetch: any) {
     }
     let url = first.url;
     let method = first.method.toUpperCase();
-    let nextInput = input;
-    let nextInit: AnyInit = { ...(init || {}), redirect: 'manual' };
+    let request = await effectiveRequest(input, init, method);
     for (let hop = 0; ; hop += 1) {
-      const response = await originalFetch(nextInput, nextInit);
+      const response = await originalFetch(url, { ...request, redirect: 'manual' });
       const location = response?.headers?.get?.('location');
       if (!REDIRECT_STATUSES.has(response?.status) || !location) {
-        return response;
+        return hop > 0 ? markRedirected(response, url) : response;
       }
       if (hop >= MAX_REDIRECTS) {
         throw new TypeError('fetch failed: too many redirects');
       }
       const target = new URL(String(location), url).toString();
       const status = response.status as number;
-      // 303, and 301/302 after a POST, continue as GET without a body (fetch spec).
-      const toGet = status === 303 || ((status === 301 || status === 302) && method === 'POST');
+      // 303 (except HEAD), and 301/302 after a POST, continue as GET without a body (fetch spec).
+      const toGet = (status === 303 && method !== 'HEAD') || ((status === 301 || status === 302) && method === 'POST');
       if (toGet) method = 'GET';
       await checkOutboundRequest(method, target);
       try { await response.body?.cancel?.(); } catch { /* already consumed */ }
-      const carried: Record<string, unknown> = { ...(nextInit || {}), method, redirect: 'manual' };
-      if (toGet) delete carried.body;
-      if (new URL(target).origin !== new URL(url).origin && carried.headers) {
-        // Never forward credentials to another origin.
-        carried.headers = withoutCredentials(carried.headers);
+      let headers: Record<string, string> = request.headers;
+      const next: Record<string, any> = { ...request, method };
+      if (toGet) {
+        delete next.body;
+        headers = withoutHeaders(headers, BODY_HEADERS);
       }
+      if (new URL(target).origin !== new URL(url).origin) {
+        // Never forward credentials to another origin.
+        headers = withoutHeaders(headers, CREDENTIAL_HEADERS);
+      }
+      next.headers = headers;
       url = target;
-      nextInput = target;
-      nextInit = carried;
+      request = next;
     }
   };
 }
