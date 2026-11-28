@@ -225,7 +225,9 @@ async function servers(): Promise<{ a: string; b: string; seen: Seen[]; close: (
   const sa = http.createServer(handler);
   const sb = http.createServer(handler);
   const a = `http://127.0.0.1:${await listen(sa)}`;
-  bUrl = `http://localhost:${await listen(sb)}`;
+  // Same loopback address, another port: still another origin. Not `localhost`, which Node 18
+  // resolves to ::1 first while the server listens on 127.0.0.1.
+  bUrl = `http://127.0.0.1:${await listen(sb)}`;
   return {
     a,
     b: bUrl,
