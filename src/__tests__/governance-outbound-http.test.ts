@@ -331,3 +331,111 @@ describeNative('redirects with native Request and Response', () => {
     expect(seen.map(([, url]) => url)).toEqual([`${env.a}/redirect/307/other`, `${env.b}/final`]);
   });
 });
+
+describeNative('native header semantics and request_fingerprint', () => {
+  let env: Awaited<ReturnType<typeof servers>>;
+  const nativeFetch = g.fetch;
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const crypto = require('crypto') as typeof import('crypto');
+  const fingerprint = (method: string, url: string, body: string | null) =>
+    crypto
+      .createHmac('sha256', 'test-key')
+      .update(`${method}\n${url}\n${body === null ? 'none' : crypto.createHash('sha256').update(body).digest('hex')}`)
+      .digest('hex');
+
+  function inputs() {
+    const seen: Record<string, string>[] = [];
+    jest.spyOn(pep, 'checkPolicy').mockImplementation(async ({ context }) => {
+      seen.push({ ...(context as { input: Record<string, string> }).input });
+      return { effect: 'allow', would_have: false };
+    });
+    return seen;
+  }
+
+  beforeEach(async () => {
+    jest.restoreAllMocks();
+    setOutboundHttpChecks(true);
+    env = await servers();
+  });
+  afterEach(async () => {
+    _unpatchOutboundFetchForTests();
+    await env.close();
+  });
+
+  it('init headers replace a Request headers on an allowed request, as native fetch does', async () => {
+    inputs();
+    const make = () => new g.Request(`${env.a}/final`, { headers: { 'x-drop': 'old', 'x-both': 'old' } });
+    const init = { headers: { 'x-keep': 'new', 'x-both': 'new' } };
+    await nativeFetch(make(), init);
+    await governed(() => guardFetch(nativeFetch)(make(), init));
+    const [native, checked] = env.seen.map((s) => s.headers);
+    expect(native['x-drop']).toBeUndefined();
+    expect(checked['x-drop']).toBeUndefined();
+    expect([checked['x-keep'], checked['x-both']]).toEqual([native['x-keep'], native['x-both']]);
+    expect([checked['x-keep'], checked['x-both']]).toEqual(['new', 'new']);
+  });
+
+  it('init headers replace a Request headers on every redirect hop too', async () => {
+    inputs();
+    const request = new g.Request(`${env.a}/redirect/307/same`, { headers: { 'x-drop': 'old' } });
+    await governed(() => guardFetch(nativeFetch)(request, { headers: { 'x-keep': 'new' } }));
+    expect(env.seen.map((s) => [s.headers['x-drop'], s.headers['x-keep']])).toEqual([
+      [undefined, 'new'],
+      [undefined, 'new'],
+    ]);
+  });
+
+  it('sends a keyed fingerprint of method, full URL and body, and no query in clear', async () => {
+    const seen = inputs();
+    const url = `${env.a}/final?token=s3cr3t`;
+    await governed(() => guardFetch(nativeFetch)(url, { method: 'POST', body: 'payload' }));
+    expect(seen).toHaveLength(1);
+    expect(Object.keys(seen[0]).sort()).toEqual(['method', 'request_fingerprint', 'url']);
+    expect(seen[0].request_fingerprint).toBe(fingerprint('POST', url, 'payload'));
+    expect(JSON.stringify(seen)).not.toContain('s3cr3t');
+    expect(JSON.stringify(seen)).not.toContain('token');
+  });
+
+  it('the same request gets the same fingerprint; a query, body or method change another', async () => {
+    const seen = inputs();
+    const send = (url: string, init: Record<string, unknown>) => governed(() => guardFetch(nativeFetch)(url, init));
+    await send(`${env.a}/final?id=1`, { method: 'POST', body: 'x' });
+    await send(`${env.a}/final?id=1#ignored-fragment`, { method: 'POST', body: 'x' });
+    await send(`${env.a}/final?id=2`, { method: 'POST', body: 'x' });
+    await send(`${env.a}/final?id=1`, { method: 'POST', body: 'y' });
+    await send(`${env.a}/final?id=1`, { method: 'PUT', body: 'x' });
+    const prints = seen.map((s) => s.request_fingerprint);
+    expect(prints[0]).toBe(prints[1]);
+    expect(new Set([prints[0], prints[2], prints[3], prints[4]]).size).toBe(4);
+  });
+
+  it('fingerprints every redirect hop by that hop', async () => {
+    const seen = inputs();
+    await governed(() => guardFetch(nativeFetch)(`${env.a}/redirect/302/same`, { method: 'POST', body: 'payload' }));
+    expect(seen.map((s) => s.request_fingerprint)).toEqual([
+      fingerprint('POST', `${env.a}/redirect/302/same`, 'payload'),
+      fingerprint('GET', `${env.a}/final`, null), // 302 after a POST: a GET without a body
+    ]);
+  });
+
+  it('fingerprints a streamed body from its buffered bytes', async () => {
+    const seen = inputs();
+    const stream = new g.ReadableStream({
+      start(controller: any) {
+        controller.enqueue(new TextEncoder().encode('chunk'));
+        controller.close();
+      },
+    });
+    await governed(() => guardFetch(nativeFetch)(`${env.a}/final`, { method: 'PUT', body: stream, duplex: 'half' }));
+    expect(seen[0].request_fingerprint).toBe(fingerprint('PUT', `${env.a}/final`, 'chunk'));
+    expect(env.seen[0].body).toBe('chunk');
+  });
+
+  it('with redirect manual, hashes a Request body without consuming it', async () => {
+    const seen = inputs();
+    const request = new g.Request(`${env.a}/final`, { method: 'POST', body: 'payload', redirect: 'manual' });
+    await governed(() => guardFetch(nativeFetch)(request));
+    expect(seen[0].request_fingerprint).toBe(fingerprint('POST', `${env.a}/final`, 'payload'));
+    expect(env.seen[0].body).toBe('payload');
+  });
+});

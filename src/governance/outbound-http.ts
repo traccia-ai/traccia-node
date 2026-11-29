@@ -23,10 +23,18 @@
  * Proxy-Authorization are dropped when the origin changes. The final response
  * reports the final URL and `redirected: true`, as a native fetch would.
  *
+ * The effective request is built as fetch builds it, with `new Request(input, init)`:
+ * headers in init replace a Request's headers instead of adding to them.
+ *
  * Only the destination is sent for the check: scheme, host, port and path. User
- * names, passwords, query strings and fragments never leave the process.
+ * names, passwords, query strings and fragments never leave the process. With it
+ * goes `request_fingerprint`: an HMAC-SHA256, keyed with the SDK's API key, of the
+ * method, the full URL (query kept, user info and fragment removed) and a SHA-256
+ * of the body (`none` without one, `unhashed` when it cannot be read without being
+ * consumed). It is opaque to Traccia and binds an approval to the exact request.
  */
 
+import { createHash, createHmac } from 'crypto';
 import { resolveClientCredentials } from '../config/client-config';
 import { pepEnabled } from '../config/runtime-config';
 import { checkPolicy } from './pep';
@@ -85,12 +93,50 @@ export function sanitizeDestination(url: string): string {
   }
 }
 
-export async function checkOutboundRequest(method: string, url: string): Promise<void> {
+export const NO_BODY = 'none';
+export const UNHASHED = 'unhashed';
+
+/** SHA-256 hex of a body's exact bytes, `none` without one, `unhashed` when it cannot be read. */
+export function bodyDigest(body: unknown): string {
+  if (body === undefined || body === null) return NO_BODY;
+  let bytes: Uint8Array | undefined;
+  if (typeof body === 'string') bytes = new TextEncoder().encode(body);
+  else if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+  else if (ArrayBuffer.isView(body)) bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) bytes = new TextEncoder().encode(body.toString());
+  if (!bytes) return UNHASHED;
+  if (bytes.byteLength === 0) return NO_BODY;
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function urlWithoutFragment(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+/** Opaque identity of one request, keyed with the API key. Undefined without a key. */
+export function requestFingerprint(method: string, url: string, bodyHash: string, apiKey: string | undefined): string | undefined {
+  if (!apiKey) return undefined;
+  const message = [(method || 'GET').toUpperCase(), urlWithoutFragment(url), bodyHash].join('\n');
+  return createHmac('sha256', apiKey).update(message, 'utf8').digest('hex');
+}
+
+export async function checkOutboundRequest(method: string, url: string, bodyHash: string = UNHASHED): Promise<void> {
   if (!shouldCheckOutbound(url)) return;
   const upper = (method || 'GET').toUpperCase();
+  const input: Record<string, string> = { url: sanitizeDestination(url), method: upper };
+  const fingerprint = requestFingerprint(upper, url, bodyHash, resolveClientCredentials().apiKey);
+  if (fingerprint) input.request_fingerprint = fingerprint;
   await checkPolicy({
     action: { type: 'http_request', name: 'http_request', method: upper },
-    context: { input: { url: sanitizeDestination(url), method: upper } },
+    context: { input },
   });
 }
 
@@ -174,8 +220,41 @@ async function replayableBody(body: any): Promise<any> {
   return out;
 }
 
-/** What fetch(input, init) sends, as one RequestInit that can be resent at every hop. */
+/** init with a stream body read into memory, so it can be resent (and hashed). */
+async function replayableInit(init: AnyInit): Promise<AnyInit> {
+  if (!init || !('body' in init) || !isStream(init.body)) return init;
+  return { ...init, body: await replayableBody(init.body) };
+}
+
+/**
+ * What fetch(input, init) sends, as one RequestInit that can be resent at every hop. Built
+ * with `new Request(input, init)`, as fetch builds it: init's headers replace a Request's.
+ */
 async function effectiveRequest(input: any, init: AnyInit, method: string): Promise<Record<string, any>> {
+  const RequestCtor = (globalThis as any).Request;
+  if (typeof RequestCtor === 'function') {
+    let built: any;
+    try {
+      built = new RequestCtor(input, init);
+    } catch {
+      built = undefined; // a used Request or an exotic input: read it by hand below
+    }
+    if (built) {
+      const out: Record<string, any> = { method, headers: mergedHeaders(built.headers) };
+      for (const key of REQUEST_OPTIONS) {
+        const value = built[key];
+        if (value !== undefined && value !== REQUEST_DEFAULTS[key]) out[key] = value;
+      }
+      if (built.body != null && method !== 'GET' && method !== 'HEAD') {
+        out.body = new Uint8Array(await built.arrayBuffer());
+      }
+      return out;
+    }
+  }
+  return effectiveRequestByHand(input, init, method);
+}
+
+async function effectiveRequestByHand(input: any, init: AnyInit, method: string): Promise<Record<string, any>> {
   const request = isRequest(input) ? input : undefined;
   const options: Record<string, any> = {};
   for (const key of REQUEST_OPTIONS) {
@@ -189,7 +268,9 @@ async function effectiveRequest(input: any, init: AnyInit, method: string): Prom
     body = new Uint8Array(await request.clone().arrayBuffer());
   }
   body = await replayableBody(body);
-  const out: Record<string, any> = { ...options, method, headers: mergedHeaders(request?.headers, init?.headers) };
+  // As new Request(input, init): headers in init replace the Request's, they are not merged.
+  const headers = init && init.headers !== undefined ? mergedHeaders(init.headers) : mergedHeaders(request?.headers);
+  const out: Record<string, any> = { ...options, method, headers };
   if (body !== undefined && body !== null) out.body = body;
   return out;
 }
@@ -204,6 +285,18 @@ function markRedirected(response: any, url: string): any {
   return response;
 }
 
+/** The body hash of a request sent as it is (no redirect handling), without consuming it. */
+async function bodyHashOf(input: any, init: AnyInit, method: string): Promise<string> {
+  if (method === 'GET' || method === 'HEAD') return NO_BODY;
+  if (init && 'body' in init) return isStream(init.body) ? UNHASHED : bodyDigest(init.body);
+  if (!isRequest(input) || input.body == null) return NO_BODY;
+  try {
+    return bodyDigest(new Uint8Array(await input.clone().arrayBuffer()));
+  } catch {
+    return UNHASHED;
+  }
+}
+
 /** fetch with a policy check before each hop. */
 export function guardFetch(originalFetch: any) {
   return async function checkedFetch(input: any, init?: AnyInit): Promise<any> {
@@ -212,13 +305,14 @@ export function guardFetch(originalFetch: any) {
       return originalFetch(input, init);
     }
     const redirect = init?.redirect ?? (input && typeof input === 'object' ? input.redirect : undefined) ?? 'follow';
-    await checkOutboundRequest(first.method, first.url);
+    let method = first.method.toUpperCase();
     if (redirect !== 'follow') {
+      await checkOutboundRequest(method, first.url, await bodyHashOf(input, init, method));
       return originalFetch(input, init);
     }
     let url = first.url;
-    let method = first.method.toUpperCase();
-    let request = await effectiveRequest(input, init, method);
+    let request = await effectiveRequest(input, await replayableInit(init), method);
+    await checkOutboundRequest(method, url, bodyDigest(request.body));
     for (let hop = 0; ; hop += 1) {
       const response = await originalFetch(url, { ...request, redirect: 'manual' });
       const location = response?.headers?.get?.('location');
@@ -233,7 +327,7 @@ export function guardFetch(originalFetch: any) {
       // 303 (except HEAD), and 301/302 after a POST, continue as GET without a body (fetch spec).
       const toGet = (status === 303 && method !== 'HEAD') || ((status === 301 || status === 302) && method === 'POST');
       if (toGet) method = 'GET';
-      await checkOutboundRequest(method, target);
+      await checkOutboundRequest(method, target, toGet ? NO_BODY : bodyDigest(request.body));
       try { await response.body?.cancel?.(); } catch { /* already consumed */ }
       let headers: Record<string, string> = request.headers;
       const next: Record<string, any> = { ...request, method };
