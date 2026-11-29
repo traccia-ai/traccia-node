@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- `init({ checkOutboundHttp: true })` (or `TRACCIA_CHECK_OUTBOUND_HTTP=1`) checks every `fetch()` sent inside `govern()` against your policies before it is sent, so an Environment Boundary policy can stop an agent outside production from calling a production URL. Each redirect hop is checked: redirects are followed hop by hop, and credentials are not forwarded to another origin. A request with `redirect: 'manual'` or `'error'` is checked once. A deny throws `AgentBlockedError` and a held approval `ApprovalPending` before anything is sent. Requests to Traccia itself are never checked. Off by default
+
 ## [0.1.22] - 2026-11-28
 
 ### Added
