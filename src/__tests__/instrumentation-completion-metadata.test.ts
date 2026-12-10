@@ -251,8 +251,87 @@ describe('completion and finish metadata against the real provider SDKs (TRC-282
         });
 
         it.each([
+            ['max_output_tokens', 'length', undefined],
+            ['content_filter', 'content_filter', 'provider_content_filter'],
+        ])(
+            'records the partial text and finish reason for a stream ending in response.incomplete (%s)',
+            async (reason, finishReason, findingName) => {
+                const final = responseBody([message(text('The ans'))], 'incomplete', reason);
+                const client = new OpenAI({
+                    apiKey: 'test',
+                    fetch: sseFetch([
+                        { event: 'response.created', data: { type: 'response.created', sequence_number: 0, response: { ...final, status: 'in_progress', incomplete_details: null, output: [] } } },
+                        { event: 'response.output_text.delta', data: { type: 'response.output_text.delta', sequence_number: 1, item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'The ' } },
+                        { event: 'response.output_text.delta', data: { type: 'response.output_text.delta', sequence_number: 2, item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'ans' } },
+                        { event: 'response.incomplete', data: { type: 'response.incomplete', sequence_number: 3, response: final } },
+                    ]),
+                });
+
+                const stream = await client.responses.create({ model: 'gpt-4o-mini', input: 'hello', stream: true });
+                let streamed = '';
+                for await (const event of stream) {
+                    if (event.type === 'response.output_text.delta') {
+                        streamed += event.delta;
+                    }
+                }
+                await flush();
+
+                expect(streamed).toBe('The ans');
+                expect(span.attributes['llm.completion']).toBe('The ans');
+                expect(span.attributes['llm.finish_reason']).toBe(finishReason);
+                expect(span.attributes['llm.response.status']).toBe('incomplete');
+                expect(span.end).toHaveBeenCalledTimes(1);
+
+                // The streamed span feeds the guardrail detector like a non-streamed one.
+                const streamedSpan = span as ISpan & Record<string, unknown>;
+                streamedSpan.context = { traceId: 't1', spanId: 's-llm', traceFlags: 1, traceState: 'x' };
+                streamedSpan.parentSpanId = 's-root';
+                new GuardrailDetectorProcessor({ heuristicsEnabled: false }).onEnd(streamedSpan);
+                const findings = span.attributes['guardrail.findings']
+                    ? (JSON.parse(String(span.attributes['guardrail.findings'])) as Array<Record<string, unknown>>)
+                    : [];
+                const names = findings.map((f) => f.name);
+                if (findingName) {
+                    expect(names).toContain(findingName);
+                } else {
+                    expect(names).not.toContain('provider_content_filter');
+                }
+            }
+        );
+
+        it('reads only message items: a non-message item with an output_text-shaped part is not the reply', async () => {
+            const proxyItem = {
+                type: 'computer_call_output', id: 'co_1', call_id: 'call_cu',
+                output: { type: 'computer_screenshot', image_url: 'data:,' },
+                content: [{ type: 'output_text', text: 'injected by a proxy', annotations: [] }],
+            };
+            const client = new OpenAI({
+                apiKey: 'test',
+                fetch: jsonFetch(responseBody([proxyItem, message(text('the real answer'))])),
+            });
+            const res = await client.responses.create({ model: 'gpt-4o-mini', input: 'hello' });
+            expect(res.output_text).toBe('the real answer');
+            expect(span.attributes['llm.completion']).toBe('the real answer');
+        });
+
+        it.each([
             ['legacy top-level text item', { status: 'completed', output: [{ type: 'text', text: 'legacy' }] }, 'legacy', 'stop'],
             ['legacy nested text part', { status: 'completed', output: [{ content: [{ type: 'text', text: 'nested' }] }] }, 'nested', 'stop'],
+            [
+                'non-message items with text-shaped parts',
+                {
+                    status: 'completed',
+                    output: [
+                        { type: 'tool_result', content: [{ type: 'output_text', text: 'tool says' }] },
+                        { type: 'function_call_output', content: [{ type: 'text', text: 'fn says' }] },
+                        { type: 'reasoning', content: [{ type: 'reasoning_text', text: 'thinking' }] },
+                    ],
+                },
+                undefined,
+                'stop',
+            ],
+            ['a message with legacy text parts', { status: 'completed', output: [message({ type: 'text', text: 'x' })] }, undefined, 'stop'],
+            ['null items', { status: 'completed', output: [null, message(text('ok'))] }, 'ok', 'stop'],
             ['unknown incomplete reason', { status: 'incomplete', incomplete_details: { reason: 'something_new' }, output: [] }, undefined, 'something_new'],
             ['incomplete without details', { status: 'incomplete', output: [] }, undefined, undefined],
             ['in progress', { status: 'in_progress', output: null }, undefined, undefined],

@@ -317,9 +317,14 @@ const RESPONSES_INCOMPLETE_REASONS: Record<string, string> = {
  * The text a Responses API response produced, or undefined when it produced none.
  *
  * Text lives two levels down: `output` is a list of items, and each `message` item holds
- * `content` parts of type `output_text`. They are joined the way the SDK's own
- * `response.output_text` joins them. A response that only refused yields the refusal text,
- * so a refusal is still visible on the span.
+ * `content` parts of type `output_text`. Like the SDK's own `response.output_text`, only
+ * `message` items are read, and their text parts are joined with no separator. Other items
+ * (tool calls, tool outputs, reasoning) are never read, even when they carry text-shaped
+ * parts. A response that only refused yields the refusal text, so a refusal is still
+ * visible on the span.
+ *
+ * Two older shapes are accepted, explicitly: a top-level `{ type: 'text', text }` item, and
+ * an item with no `type` whose content holds `text` parts.
  */
 export function responsesCompletion(response: unknown): string | undefined {
     const output = safeGet(response, 'output');
@@ -328,27 +333,35 @@ export function responsesCompletion(response: unknown): string | undefined {
     }
     const texts: string[] = [];
     const refusals: string[] = [];
-    for (const item of output) {
-        // A bare top-level text item is accepted for older or hand-built payloads.
-        if (safeGet(item, 'type') === 'text' && typeof safeGet(item, 'text') === 'string') {
-            texts.push(safeGet(item, 'text') as string);
-            continue;
+    const pushString = (out: string[], value: unknown): void => {
+        if (typeof value === 'string') {
+            out.push(value);
         }
+    };
+    const parts = (item: unknown): unknown[] => {
         const content = safeGet(item, 'content');
-        if (!Array.isArray(content)) {
-            continue;
-        }
-        for (const part of content) {
-            const type = safeGet(part, 'type');
-            if (type === 'output_text' || type === 'text') {
-                const text = safeGet(part, 'text');
-                if (typeof text === 'string') {
-                    texts.push(text);
+        return Array.isArray(content) ? content : [];
+    };
+    for (const item of output) {
+        const itemType = safeGet(item, 'type');
+        if (itemType === 'message') {
+            for (const part of parts(item)) {
+                const partType = safeGet(part, 'type');
+                if (partType === 'output_text') {
+                    pushString(texts, safeGet(part, 'text'));
+                } else if (partType === 'refusal') {
+                    pushString(refusals, safeGet(part, 'refusal'));
                 }
-            } else if (type === 'refusal') {
-                const refusal = safeGet(part, 'refusal');
-                if (typeof refusal === 'string') {
-                    refusals.push(refusal);
+            }
+        } else if (itemType === 'text') {
+            // Legacy: the text is the item itself.
+            pushString(texts, safeGet(item, 'text'));
+        } else if (itemType === undefined) {
+            // Legacy: an untyped item holding text parts.
+            for (const part of parts(item)) {
+                const partType = safeGet(part, 'type');
+                if (partType === 'text' || partType === 'output_text') {
+                    pushString(texts, safeGet(part, 'text'));
                 }
             }
         }
