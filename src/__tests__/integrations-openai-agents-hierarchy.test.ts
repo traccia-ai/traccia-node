@@ -21,6 +21,7 @@ type FakeSpan = {
 };
 
 const msToNs = (ms: number) => ms * 1_000_000;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const iso = (ms: number) => new Date(ms).toISOString();
 
 function span(
@@ -139,14 +140,77 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
   });
 
   it('ends the trace root no earlier than a child the framework timestamped past our clock', () => {
-    const future = Date.now() + 2_000;
+    const now = Date.now();
+    const future = now + 2_000;
+    const times = { startedAt: iso(now), endedAt: iso(future) };
     processor.onTraceStart({ traceId: 'trace_f', name: 'wf' });
-    processor.onSpanStart(span('a', 'trace_f', null, 'agent', 'triage'));
-    processor.onSpanEnd(span('a', 'trace_f', null, 'agent', 'triage', { endedAt: iso(future) }));
+    processor.onSpanStart(span('a', 'trace_f', null, 'agent', 'triage', times));
+    processor.onSpanEnd(span('a', 'trace_f', null, 'agent', 'triage', times));
     processor.onTraceEnd({ traceId: 'trace_f' });
     const s = byName();
     expect(s['agent.triage'].endTimeNs).toBe(msToNs(future));
     expect(s['wf'].endTimeNs!).toBeGreaterThanOrEqual(msToNs(future));
+  });
+
+  it('uses the time between callbacks when the SDK gives only a start', async () => {
+    // Review: a start recorded 30s back with no end must not report 30s of work.
+    const started = Date.now() - 30_000;
+    processor.onTraceStart({ traceId: 'trace_os', name: 'wf' });
+    (processor as any).traceMap.get('trace_os').span.startTimeNs = msToNs(started - 1_000);
+    processor.onSpanStart(span('a', 'trace_os', null, 'agent', 'triage', { startedAt: iso(started) }));
+    await sleep(20);
+    processor.onSpanEnd(span('a', 'trace_os', null, 'agent', 'triage', { startedAt: iso(started) }));
+    processor.onTraceEnd({ traceId: 'trace_os' });
+    const a = byName()['agent.triage'];
+    expect(a.startTimeNs).toBe(msToNs(started));
+    expect(a.durationNs!).toBeGreaterThanOrEqual(msToNs(15));
+    expect(a.durationNs!).toBeLessThan(msToNs(1_000));
+  });
+
+  it('uses the time between callbacks when the SDK gives only an end', async () => {
+    const ended = Date.now() + 30_000;
+    processor.onTraceStart({ traceId: 'trace_oe', name: 'wf' });
+    processor.onSpanStart(span('a', 'trace_oe', null, 'agent', 'triage'));
+    await sleep(20);
+    processor.onSpanEnd(span('a', 'trace_oe', null, 'agent', 'triage', { endedAt: iso(ended) }));
+    processor.onTraceEnd({ traceId: 'trace_oe' });
+    const a = byName()['agent.triage'];
+    expect(a.durationNs!).toBeGreaterThanOrEqual(msToNs(15));
+    expect(a.durationNs!).toBeLessThan(msToNs(1_000));
+  });
+
+  it('times a held span without timestamps by its callbacks, not by when waiting stopped', async () => {
+    // Review: a child that finished before the workflow ended appeared ~5s after it.
+    processor = new TracciaAgentsTracingProcessor({ parentWaitMs: 200 });
+    (processor as any).tracer = provider.getTracer('openai.agents');
+    processor.onTraceStart({ traceId: 'trace_hc', name: 'wf' });
+    const startCb = Date.now();
+    processor.onSpanStart(span('child', 'trace_hc', 'missing', 'function', 'lookup'));
+    await sleep(20);
+    processor.onSpanEnd(span('child', 'trace_hc', 'missing', 'function', 'lookup'));
+    const endCb = Date.now();
+    processor.onTraceEnd({ traceId: 'trace_hc' });
+    await sleep(300); // the parent never starts: released after parentWaitMs
+    const s = byName();
+    const c = s['agent.tool.lookup'];
+    expect(c.startTimeNs).toBeGreaterThanOrEqual(msToNs(startCb));
+    expect(c.startTimeNs).toBeLessThanOrEqual(msToNs(startCb + 5));
+    expect(c.endTimeNs!).toBeLessThanOrEqual(msToNs(endCb + 5));
+    expect(c.endTimeNs!).toBeLessThanOrEqual(s['wf'].endTimeNs! + msToNs(5));
+    expect(c.durationNs!).toBeGreaterThanOrEqual(msToNs(15));
+  });
+
+  it('times an early end without timestamps by when it arrived', async () => {
+    processor.onTraceStart({ traceId: 'trace_ec', name: 'wf' });
+    processor.onSpanEnd(span('a', 'trace_ec', null, 'agent', 'triage')); // before its start
+    const endCb = Date.now();
+    await sleep(50);
+    processor.onSpanStart(span('a', 'trace_ec', null, 'agent', 'triage'));
+    processor.onTraceEnd({ traceId: 'trace_ec' });
+    const a = byName()['agent.triage'];
+    // No timestamps: never longer than the callbacks show (here the end came first).
+    expect(a.durationNs).toBe(0);
+    expect(a.endTimeNs!).toBeGreaterThanOrEqual(msToNs(endCb));
   });
 
   it('falls back to the callback time when timestamps are missing or invalid', () => {
@@ -370,6 +434,37 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
     Object.defineProperty(bad.spanData, 'usage', { get() { throw new Error('bad usage'); } });
     expect(() => processor.onSpanEnd(bad)).not.toThrow();
     expect(byName()['llm.agents.generation']).toBeDefined();
+  });
+});
+
+describe('Span end time handed to OpenTelemetry', () => {
+  const fakeOtelSpan = () => {
+    const ends: unknown[] = [];
+    const otel = {
+      spanContext: () => ({ traceId: 'a'.repeat(32), spanId: 'b'.repeat(16), traceFlags: 1 }),
+      setAttribute: () => otel, setAttributes: () => otel, addEvent: () => otel,
+      setStatus: () => otel, updateName: () => otel, isRecording: () => true,
+      recordException: () => {}, end: (t?: unknown) => { ends.push(t); },
+    };
+    return { otel, ends };
+  };
+
+  it('is the end Traccia records when the start was given, even for end() with no time', () => {
+    // Review: with a given start, OTel used its own clock for end() and could disagree.
+    const { Span } = require('../tracer/span');
+    const { nsToHrTime } = require('../tracer/span');
+    const { otel, ends } = fakeOtelSpan();
+    const s = new Span('s', otel, undefined, undefined, undefined, Date.now() * 1_000_000);
+    s.end();
+    expect(ends).toEqual([nsToHrTime(s.endTimeNs)]);
+  });
+
+  it('is left to OpenTelemetry when neither start nor end was given', () => {
+    const { Span } = require('../tracer/span');
+    const { otel, ends } = fakeOtelSpan();
+    const s = new Span('s', otel);
+    s.end();
+    expect(ends).toEqual([undefined]);
   });
 });
 

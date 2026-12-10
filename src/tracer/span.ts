@@ -39,6 +39,8 @@ export class Span implements ISpan {
   private otelSpan: OTelSpan;
   private provider: TracerProvider;
   private ended = false;
+  /** The start was given, not read from the clock OpenTelemetry would use. */
+  private explicitStart = false;
 
   constructor(
     name: string,
@@ -53,7 +55,12 @@ export class Span implements ISpan {
     this.provider = provider;
     this.parentSpanId = parentSpanId;
     this.attributes = attributes ? { ...attributes } : {};
-    this.startTimeNs = isValidTimeNs(startTimeNs) ? startTimeNs : nowNs();
+    if (isValidTimeNs(startTimeNs)) {
+      this.explicitStart = true;
+      this.startTimeNs = startTimeNs;
+    } else {
+      this.startTimeNs = nowNs();
+    }
   }
 
   get context(): ISpanContext {
@@ -136,7 +143,9 @@ export class Span implements ISpan {
 
     this.ended = true;
     this.flushToOtel();
-    this.otelSpan.end(explicitEnd ? nsToHrTime(this.endTimeNs) : undefined);
+    // OpenTelemetry gets the same end Traccia records whenever either end was given;
+    // left to itself it reads its own clock, which can disagree after a clock change.
+    this.otelSpan.end(explicitEnd || this.explicitStart ? nsToHrTime(this.endTimeNs) : undefined);
 
     // The run is over once its local root span ends; drop its policy evidence.
     if (!this.parentSpanId) {

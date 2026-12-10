@@ -97,8 +97,18 @@ const PENDING_LIMIT = 1024;
 interface PendingSpan {
   start: AgentsSpan;
   parentId: string;
+  /** When the start callback arrived (Date clock), for a span without `startedAt`. */
+  startCallbackNs: number;
   end?: AgentsSpan;
+  /** When the end callback arrived, for a span without `endedAt`. */
+  endCallbackNs?: number;
   timer?: ReturnType<typeof setTimeout>;
+}
+
+/** An end callback that arrived before its span's start callback, and when it arrived. */
+interface EarlyEnd {
+  span: AgentsSpan;
+  callbackNs: number;
 }
 
 export interface TracciaAgentsTracingProcessorOptions {
@@ -127,7 +137,7 @@ export class TracciaAgentsTracingProcessor {
   private pending: Map<string, PendingSpan> = new Map();
   private waitingOn: Map<string, string[]> = new Map();
   /** Bounded: end callbacks that arrived before their span's start callback. */
-  private earlyEnds: Map<string, AgentsSpan> = new Map();
+  private earlyEnds: Map<string, EarlyEnd> = new Map();
 
   constructor(options: TracciaAgentsTracingProcessorOptions = {}) {
     const wait = options.parentWaitMs;
@@ -137,7 +147,10 @@ export class TracciaAgentsTracingProcessor {
   /** Agents traceId -> root Traccia span and the latest end time of its spans. */
   private traceMap: Map<string, { span: TracciaSpanLike; lastEndNs?: number }> = new Map();
   /** Agents spanId -> Traccia span and its Agents traceId. */
-  private spanMap: Map<string, { span: TracciaSpanLike; traceId?: string }> = new Map();
+  private spanMap: Map<
+    string,
+    { span: TracciaSpanLike; traceId?: string; frameworkStartNs?: number; callbackStartNs: number }
+  > = new Map();
   /** Bounded: Agents traceId / spanId -> ended Traccia span, for late child callbacks. */
   private endedTraces: Map<string, TracciaSpanLike> = new Map();
   private endedSpans: Map<string, TracciaSpanLike> = new Map();
@@ -197,11 +210,13 @@ export class TracciaAgentsTracingProcessor {
 
   onSpanStart(span: AgentsSpan): void {
     try {
+      // Saved now: a held span is started later, and must not take that time.
+      const callbackNs = nowNs();
       if (span.parentId && !this.parentKnown(span.parentId)) {
-        this.hold(span, span.parentId);
+        this.hold(span, span.parentId, callbackNs);
         return;
       }
-      this.startSpan(span);
+      this.startSpan(span, callbackNs);
     } catch {
       // Don't break agent execution on tracing errors
     }
@@ -213,8 +228,8 @@ export class TracciaAgentsTracingProcessor {
   }
 
   /** Hold a span until its declared parent starts, with a bounded wait. */
-  private hold(span: AgentsSpan, parentId: string): void {
-    const entry: PendingSpan = { start: span, parentId };
+  private hold(span: AgentsSpan, parentId: string, startCallbackNs: number): void {
+    const entry: PendingSpan = { start: span, parentId, startCallbackNs };
     this.pending.set(span.spanId, entry);
     const siblings = this.waitingOn.get(parentId) ?? [];
     siblings.push(span.spanId);
@@ -244,16 +259,16 @@ export class TracciaAgentsTracingProcessor {
     if (siblings.length) this.waitingOn.set(parentId, siblings);
     else this.waitingOn.delete(parentId);
     try {
-      this.startSpan(entry.start);
-      if (entry.end) this.onSpanEnd(entry.end);
+      this.startSpan(entry.start, entry.startCallbackNs);
+      if (entry.end) this.endSpan(entry.end, entry.endCallbackNs ?? nowNs());
     } catch {
       // Don't break agent execution on tracing errors
     }
   }
 
   /** Start a span's Traccia span, then release any spans that were waiting on it. */
-  private startSpan(span: AgentsSpan): void {
-    this.createSpan(span);
+  private startSpan(span: AgentsSpan, callbackNs: number): void {
+    this.createSpan(span, callbackNs);
     const waiting = this.waitingOn.get(span.spanId);
     if (waiting) {
       for (const childId of [...waiting]) this.release(childId);
@@ -262,11 +277,11 @@ export class TracciaAgentsTracingProcessor {
     const earlyEnd = this.earlyEnds.get(span.spanId);
     if (earlyEnd) {
       this.earlyEnds.delete(span.spanId);
-      this.onSpanEnd(earlyEnd);
+      this.endSpan(earlyEnd.span, earlyEnd.callbackNs);
     }
   }
 
-  private createSpan(span: AgentsSpan): void {
+  private createSpan(span: AgentsSpan, callbackStartNs: number): void {
     const spanData = span.spanData;
     const spanName = this.getSpanName(spanData);
     const attributes = this.extractAttributes(spanData);
@@ -275,22 +290,29 @@ export class TracciaAgentsTracingProcessor {
     if (span.parentId) attributes["agents.parent_id"] = span.parentId;
 
     const parent = this.resolveParent(span);
-    // Missing timestamps fall back to now on the SDK's (Date) clock, as the root does.
-    let startTimeNs = isoToNs(span.startedAt) ?? nowNs();
+    // Without `startedAt`, the time the start callback arrived (Date clock, as the root).
+    const frameworkStartNs = isoToNs(span.startedAt);
+    let startTimeNs = frameworkStartNs ?? callbackStartNs;
     if (typeof parent?.startTimeNs === "number") {
       // ISO timestamps carry milliseconds; keep children inside their parent.
       startTimeNs = Math.max(startTimeNs, parent.startTimeNs);
     }
 
     const tracciaSpan = this.getTracer().startSpan(spanName, { attributes, parent, startTimeNs });
-    this.spanMap.set(span.spanId, { span: tracciaSpan, traceId: span.traceId });
+    this.spanMap.set(span.spanId, { span: tracciaSpan, traceId: span.traceId, frameworkStartNs, callbackStartNs });
   }
 
   onSpanEnd(span: AgentsSpan): void {
+    this.endSpan(span, nowNs());
+  }
+
+  /** End a span; `callbackNs` is when its end callback arrived, kept through any wait. */
+  private endSpan(span: AgentsSpan, callbackNs: number): void {
     const held = this.pending.get(span.spanId);
     if (held) {
       // Still waiting for its parent: end it when it is started.
       held.end = span;
+      held.endCallbackNs = callbackNs;
       return;
     }
     const entry = this.spanMap.get(span.spanId);
@@ -298,7 +320,7 @@ export class TracciaAgentsTracingProcessor {
       // Not started yet (its start callback is delayed): end it when it starts.
       // An end for a span already ended is a duplicate and is ignored.
       if (!this.endedSpans.has(span.spanId)) {
-        this.earlyEnds.set(span.spanId, span);
+        this.earlyEnds.set(span.spanId, { span, callbackNs });
         if (this.earlyEnds.size > RECENTLY_ENDED_LIMIT) {
           for (const oldest of this.earlyEnds.keys()) {
             this.earlyEnds.delete(oldest);
@@ -312,8 +334,18 @@ export class TracciaAgentsTracingProcessor {
     const tracciaSpan = entry.span;
     rememberEnded(this.endedSpans, span.spanId, tracciaSpan);
 
-    // The framework's end time, never before the span's start.
-    const endTimeNs = Math.max(isoToNs(span.endedAt) ?? nowNs(), tracciaSpan.startTimeNs ?? 0);
+    const startNs = tracciaSpan.startTimeNs ?? entry.callbackStartNs;
+    const frameworkEndNs = isoToNs(span.endedAt);
+    let endTimeNs: number;
+    if (entry.frameworkStartNs !== undefined && frameworkEndNs !== undefined) {
+      // Both Agents timestamps: the framework's end, never before the (clamped) start.
+      endTimeNs = Math.max(frameworkEndNs, startNs);
+    } else {
+      // Otherwise the time between the two callbacks, from the span's start, so a
+      // framework time is never paired with a callback time (a recorded start with no
+      // end would otherwise span everything since that start).
+      endTimeNs = startNs + Math.max(callbackNs - entry.callbackStartNs, 0);
+    }
     const traceEntry = entry.traceId ? this.traceMap.get(entry.traceId) : undefined;
     if (traceEntry) {
       traceEntry.lastEndNs = Math.max(traceEntry.lastEndNs ?? 0, endTimeNs);
