@@ -37,9 +37,9 @@ import {
 } from './config/runtime-config';
 import { CostResolver, peekResolver, restoreResolver, setResolver } from './processor/cost-resolver';
 import { SDKConfig, ISpanExporter, ISpanProcessor, ITracer } from './types';
-import { configureGovernance } from './governance/config';
+import { configureGovernance, restoreGovernanceConfig, snapshotGovernanceConfig } from './governance/config';
 import { drainOpenCalls, settleOpenCalls, SHUTDOWN_SETTLE_TIMEOUT_MS } from './governance/pep';
-import { configurePrompts } from './prompts';
+import { configurePrompts, restorePromptsConfig, snapshotPromptsConfig } from './prompts';
 import { patchGemini } from './instrumentation/gemini';
 import { patchGroq, patchGroqEsm } from './instrumentation/groq';
 import { patchAxios } from './instrumentation/axios';
@@ -176,6 +176,10 @@ async function setUp(config: SDKConfig): Promise<TracerProvider> {
   const previousClientConfig = getClientConfig();
   // Peek, not getResolver(): that would parse the bundled pricing snapshot just to save it.
   const previousResolver = peekResolver();
+  // configureGovernance() and configurePrompts() keep a field a call leaves unset, so a failed
+  // attempt's endpoints would otherwise outlive it and apply to a retry with defaults.
+  const previousGovernance = snapshotGovernanceConfig();
+  const previousPrompts = snapshotPromptsConfig();
   const added: ISpanProcessor[] = [];
   const addProcessor = (processor: ISpanProcessor): void => {
     provider.addSpanProcessor(processor);
@@ -200,6 +204,8 @@ async function setUp(config: SDKConfig): Promise<TracerProvider> {
       clearClientConfig();
     }
     restoreResolver(previousResolver);
+    restoreGovernanceConfig(previousGovernance);
+    restorePromptsConfig(previousPrompts);
     throw error;
   }
 }
@@ -488,11 +494,17 @@ async function stop(state: TracciaRuntime, timeoutMs: number): Promise<void> {
     // Settle calls still open, so their spans end before the flush below, and let background
     // governance settles reach the server first.
     await settleOpenCalls(timeoutMs).catch(() => undefined);
-    await shutdownProvider(provider);
-    if (state.provider === provider) {
-      state.started = false;
-      state.provider = null;
-      state.costProvider = null;
+    try {
+      await shutdownProvider(provider);
+    } finally {
+      // Even when shutdown throws (an exporter failing to shut down): its processors have stopped
+      // taking spans, so keeping it as the started provider would let a waiting or later init()
+      // return it and drop every span. The error still reaches the stopTracing() caller.
+      if (state.provider === provider) {
+        state.started = false;
+        state.provider = null;
+        state.costProvider = null;
+      }
     }
   } finally {
     // Only now: the settles above read the init() credentials. (A settle that starts later,

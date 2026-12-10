@@ -4,7 +4,8 @@
 import { init, stopTracing, isTracingStarted, runtimeState, getTracerProvider } from '../auto';
 import { loadPricingWithSource } from '../config/pricing-config';
 import { loadConfig } from '../config/config';
-import { configureGovernance } from '../governance/config';
+import { configureGovernance, govConfig, restoreGovernanceConfig } from '../governance/config';
+import { getPromptApiBase, restorePromptsConfig, snapshotPromptsConfig } from '../prompts';
 import { getClientConfig, setClientConfig, clearClientConfig } from '../config/client-config';
 import { getResolver, setResolver, peekResolver, restoreResolver, CostResolver } from '../processor/cost-resolver';
 import { TracerProvider } from '../tracer/provider';
@@ -108,6 +109,9 @@ beforeEach(async () => {
   jest.clearAllMocks();
   mockLoadConfig.mockReturnValue(baseLoadedConfig());
   mockLoadPricing.mockResolvedValue(PRICING_OK);
+  // Governance and prompt overrides persist across init() calls by design; start each test clean.
+  restoreGovernanceConfig({ statusCacheTtlSeconds: 60 });
+  restorePromptsConfig({ cacheTtlS: 60, promptApiBase: undefined });
 });
 
 afterEach(async () => {
@@ -482,5 +486,125 @@ describe('TRC-297 init lifecycle', () => {
       expect(isTracingStarted()).toBe(true);
       expect(processorsOf(pb)).toHaveLength(expectedProcessorCount);
     }, 10000);
+  });
+  describe('governance and prompt settings of a failed init() (review)', () => {
+    const custom: SDKConfig = {
+      statusCheckEndpoint: 'https://failed.example/status',
+      postBlockEndpoint: 'https://failed.example/block',
+      statusCacheTtlSeconds: 5,
+      policyFailMode: 'closed',
+      promptApiBase: 'https://failed.example/prompts',
+      promptCacheTtlS: 7,
+    };
+
+    it("does not leave the failed attempt's settings for a retry with defaults", async () => {
+      mockLoadPricing.mockRejectedValueOnce(new Error('boom'));
+      await expect(init(cfg(custom))).rejects.toThrow('boom');
+
+      expect(govConfig.statusCheckEndpoint).toBeUndefined();
+      expect(govConfig.postBlockEndpoint).toBeUndefined();
+      expect(govConfig.statusCacheTtlSeconds).toBe(60);
+      expect(govConfig.policyFailMode).toBeUndefined();
+      expect(getPromptApiBase()).toBeUndefined();
+      expect(snapshotPromptsConfig().cacheTtlS).toBe(60);
+
+      // The reviewer's case: the retry with defaults must not use the failed endpoint.
+      await init(cfg());
+      expect(govConfig.statusCheckEndpoint).toBeUndefined();
+      expect(govConfig.postBlockEndpoint).toBeUndefined();
+      expect(getPromptApiBase()).toBeUndefined();
+    });
+
+    it('puts back the settings an earlier successful init() applied', async () => {
+      await init(
+        cfg({
+          statusCheckEndpoint: 'https://ok.example/status',
+          postBlockEndpoint: 'https://ok.example/block',
+          statusCacheTtlSeconds: 30,
+          policyFailMode: 'open',
+          promptApiBase: 'https://ok.example/prompts',
+          promptCacheTtlS: 20,
+        }),
+      );
+      await stopTracing();
+
+      mockLoadPricing.mockRejectedValueOnce(new Error('boom'));
+      await expect(init(cfg(custom))).rejects.toThrow('boom');
+
+      expect(govConfig.statusCheckEndpoint).toBe('https://ok.example/status');
+      expect(govConfig.postBlockEndpoint).toBe('https://ok.example/block');
+      expect(govConfig.statusCacheTtlSeconds).toBe(30);
+      expect(govConfig.policyFailMode).toBe('open');
+      expect(getPromptApiBase()).toBe('https://ok.example/prompts');
+      expect(snapshotPromptsConfig().cacheTtlS).toBe(20);
+    });
+
+    it('an invalid policyFailMode (which throws after the endpoints were set) leaves no endpoints behind', async () => {
+      await expect(
+        init(cfg({ statusCheckEndpoint: 'https://bad.example/status', policyFailMode: 'bogus' as never })),
+      ).rejects.toThrow(/policyFailMode/);
+
+      expect(govConfig.statusCheckEndpoint).toBeUndefined();
+      expect(isTracingStarted()).toBe(false);
+      expect(processorsOf(getTracerProvider())).toHaveLength(0);
+    });
+
+    it('a successful init() still applies its settings', async () => {
+      await init(cfg({ statusCheckEndpoint: 'https://ok.example/status', promptApiBase: 'https://ok.example/p' }));
+      expect(govConfig.statusCheckEndpoint).toBe('https://ok.example/status');
+      expect(getPromptApiBase()).toBe('https://ok.example/p');
+    });
+  });
+
+  describe('stopTracing() whose shutdown throws (review)', () => {
+    function failingExporter(error: Error): ISpanExporter & { export: jest.Mock; shutdown: jest.Mock } {
+      return {
+        export: jest.fn().mockResolvedValue(true),
+        shutdown: jest.fn().mockRejectedValue(error),
+      };
+    }
+
+    it('reports the error but still clears the stopped provider', async () => {
+      const err = new Error('exporter shutdown failed');
+      const old = await init(cfg({ exporter: failingExporter(err) }));
+
+      await expect(stopTracing()).rejects.toBe(err);
+      expect(isTracingStarted()).toBe(false);
+      expect(runtimeState().provider).toBeNull();
+      expect(runtimeState().stopping).toBeUndefined();
+
+      // A later init() builds a fresh, working provider instead of returning the stopped one.
+      const exporter = fakeExporter();
+      const fresh = await init(cfg({ exporter }));
+      expect(fresh).not.toBe(old);
+      expect(processorsOf(fresh)).toHaveLength(expectedProcessorCount);
+      expect(isTracingStarted()).toBe(true);
+    });
+
+    it('an init() waiting on that stop gets a fresh provider whose spans are exported', async () => {
+      const err = new Error('exporter shutdown failed');
+      const shutdown = deferred<void>();
+      const oldExporter = fakeExporter();
+      oldExporter.shutdown.mockReturnValueOnce(shutdown.promise);
+      const old = await init(cfg({ exporter: oldExporter }));
+
+      const stopping = stopTracing();
+      const exporter = fakeExporter();
+      const restarted = init(cfg({ exporter }));
+      await flush();
+      shutdown.reject(err);
+
+      await expect(stopping).rejects.toBe(err);
+      const fresh = await restarted;
+      expect(fresh).not.toBe(old);
+      expect(runtimeState().provider).toBe(fresh);
+      expect(isTracingStarted()).toBe(true);
+
+      // Spans reach the new exporter: the provider is live, not the shut-down one.
+      fresh.getTracer('review').startSpan('after-failed-stop').end();
+      await fresh.forceFlush();
+      const exported = exporter.export.mock.calls.flatMap((c) => c[0] as Array<{ name: string }>);
+      expect(exported.map((sp) => sp.name)).toContain('after-failed-stop');
+    });
   });
 });

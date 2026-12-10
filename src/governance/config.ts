@@ -39,6 +39,31 @@ const host = globalThis as GovernanceConfigHost;
 
 export const govConfig = (host[GOVERNANCE_CONFIG_KEY] ??= new GovernanceConfig());
 
+/** A copy of the current overrides, for snapshotGovernanceConfig()/restoreGovernanceConfig(). */
+export type GovernanceConfigSnapshot = Required<Pick<GovernanceConfig, 'statusCacheTtlSeconds'>> &
+  Pick<GovernanceConfig, 'statusCheckEndpoint' | 'postBlockEndpoint' | 'policyFailMode'>;
+
+/** Copy the current overrides, so a failed init() can put them back (TRC-297). */
+export function snapshotGovernanceConfig(): GovernanceConfigSnapshot {
+  return {
+    statusCheckEndpoint: govConfig.statusCheckEndpoint,
+    postBlockEndpoint: govConfig.postBlockEndpoint,
+    statusCacheTtlSeconds: govConfig.statusCacheTtlSeconds,
+    policyFailMode: govConfig.policyFailMode,
+  };
+}
+
+/**
+ * Put back overrides copied with snapshotGovernanceConfig(). configureGovernance() keeps a field
+ * the call leaves unset, so without this a failed init()'s endpoints would outlive it.
+ */
+export function restoreGovernanceConfig(snapshot: GovernanceConfigSnapshot): void {
+  govConfig.statusCheckEndpoint = snapshot.statusCheckEndpoint;
+  govConfig.postBlockEndpoint = snapshot.postBlockEndpoint;
+  govConfig.statusCacheTtlSeconds = snapshot.statusCacheTtlSeconds;
+  govConfig.policyFailMode = snapshot.policyFailMode;
+}
+
 export function configureGovernance(
   options: GovernanceConfigOptions & { configFile?: string } = {},
 ): void {
