@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- OpenAI Agents SDK runs are one trace with the Agents hierarchy (TRC-294). The integration opens one Traccia root span per Agents trace (named after the workflow, inside your active span when there is one) and parents each agent, tool, generation and handoff span to its Agents parent. Before, every span started with no parent unless a Traccia span happened to be active, so a run with no enclosing span was split into one trace per span. Spans also keep the attributes they start with (`agent.span.type`, `agent.name`, `agent.tool.name`, `llm.model`, guardrail names), which were dropped
+- OpenAI Agents SDK spans start and end at the times the Agents SDK recorded (`startedAt`, `endedAt`). The Agents SDK delivers span events to processors without waiting for them, after the processors registered before Traccia, so they could be timed late. A span whose events arrive after its trace or parent ended still joins that trace. A span whose parent's start event is delayed waits for it (up to 5 seconds, or until `forceFlush()` or `shutdown()`) and is then placed under that parent, or under the trace root if the parent never starts; a span whose end event arrives before its start is ended when it starts. A span that waited keeps the times its events arrived, for any time the Agents SDK left out. When the Agents SDK leaves out one of a span's two times, the span lasts as long as the time between its start and end events, so a recorded start is never paired with an event time Each span records `agents.trace_id`, `agents.span_id` and `agents.parent_id`, and the root span records `agents.group_id` when set
+- `tracer.startSpan()` takes `startTimeNs` and `span.end()` takes an end time (epoch nanoseconds) for spans that record work timed elsewhere. A span never ends before it starts. A span started at a given time sends OpenTelemetry the end time Traccia records, also when `end()` is called without one, so the two cannot disagree after a system clock change
+
 ## [0.1.22] - 2026-11-28
 
 ### Added
