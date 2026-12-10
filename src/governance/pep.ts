@@ -2,6 +2,7 @@
  * SDK policy enforcement point: check() on LLM and tool calls under govern().
  */
 
+import { createHmac } from 'crypto';
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import { resolveClientCredentials } from '../config/client-config';
 import { getAgentId, getConfig, pepEnabled } from '../config/runtime-config';
@@ -16,7 +17,19 @@ import {
 } from './evidence';
 import { govConfig } from './config';
 import * as failMode from './fail-mode';
-import { AgentBlockedError, ApprovalPending, GovernanceConfigError, rejectedError } from './policy';
+import { ActiveCall, bindKey, deriveKey, isRunning, KEY_PATTERN, KEY_PREFIX, KeyType, Unkeyable, unkeyableFrom } from './idempotency-key';
+import { isUnconfirmed } from './unconfirmed';
+import { jsonSafe } from '../utils/json-safe';
+import {
+  AgentBlockedError,
+  ApprovalPending,
+  GovernanceConfigError,
+  IDEMPOTENCY_DENY_REASONS,
+  IDEMPOTENCY_IN_FLIGHT,
+  IdempotencyDenyReason,
+  IdempotencyRepeatError,
+  rejectedError,
+} from './policy';
 
 const CHECK_PATH = '/api/v1/policy/check';
 const DECISION_EFFECTS = ['allow', 'warn', 'reshape', 'queue', 'deny'];
@@ -38,6 +51,47 @@ export function _resetPepStateForTests(): void {
   retrievalByTrace.clear();
   promptByTrace.clear();
   httpClient = axios.create({ timeout: 2000 });
+  inFlightNow = () => Date.now();
+  inFlightSleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  inFlightJitter = jitteredDelay;
+}
+
+// A call denied as in flight re-checks (500 ms doubling to 4 s), so it runs if the first call fails.
+const IN_FLIGHT_FIRST_DELAY_MS = 500;
+const IN_FLIGHT_MAX_DELAY_MS = 4000;
+let inFlightNow: () => number = () => Date.now();
+let inFlightSleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 50-150% of the step, so callers waiting on one call do not re-check in lockstep. Exported for tests.
+export function jitteredDelay(ms: number): number {
+  return ms * (0.5 + Math.random());
+}
+let inFlightJitter: (ms: number) => number = jitteredDelay;
+
+/** Fixed clock and sleep for tests; also turns jitter off so the delays are exact. */
+export function _setInFlightClockForTests(now: () => number, sleep: (ms: number) => Promise<void>): void {
+  inFlightNow = now;
+  inFlightSleep = sleep;
+  inFlightJitter = (ms) => ms;
+}
+
+async function checkWaitingInFlight<T>(check: (recheck: boolean) => Promise<T>, waitMs: number): Promise<T> {
+  const deadline = inFlightNow() + waitMs;
+  let delay = IN_FLIGHT_FIRST_DELAY_MS;
+  let recheck = false;
+  for (;;) {
+    let pause: number;
+    try {
+      return await check(recheck);
+    } catch (error) {
+      const inFlight = error instanceof IdempotencyRepeatError && error.reason === IDEMPOTENCY_IN_FLIGHT;
+      pause = inFlightJitter(delay);
+      if (!inFlight || inFlightNow() + pause > deadline) throw error;
+    }
+    await inFlightSleep(pause);
+    delay = Math.min(delay * 2, IN_FLIGHT_MAX_DELAY_MS);
+    recheck = true;
+  }
 }
 
 /**
@@ -61,13 +115,18 @@ function resourceId(row: unknown): string | undefined {
   return undefined;
 }
 
+/** The agent checks and keys run as: init's or govern()'s agentId, else TRACCIA_AGENT_ID. */
+function resolveAgentId(): string | undefined {
+  return getAgentId() || process.env.TRACCIA_AGENT_ID;
+}
+
 /** Freshness evidence belongs to one tenant, agent and run. */
 function readScope(): { key: string; traceId: string } | undefined {
   const traceId = runKey(getCurrentSpan()?.context?.traceId);
   if (!traceId) {
     return undefined;
   }
-  const agentId = getAgentId() || process.env.TRACCIA_AGENT_ID || '';
+  const agentId = resolveAgentId() || '';
   const tenantId = getConfig().tenantId || '';
   return { key: JSON.stringify([tenantId, agentId, traceId]), traceId };
 }
@@ -307,8 +366,8 @@ export function validDecision(decision: unknown): decision is Record<string, unk
 }
 
 /**
- * No decision from Traccia: apply the fail mode (TRC-342). A rejection of the key
- * after this check was sent wins over any fail mode.
+ * No decision from Traccia: apply the fail mode. A rejection of the key after this check was sent
+ * wins over any fail mode.
  */
 function unresolved(ident: string, startedAt: number, reason: string, detail: string): Record<string, unknown> {
   const rejected = failMode.rejectedSince(ident, startedAt);
@@ -341,7 +400,7 @@ export async function checkPolicy(input: {
       'Traccia API key or endpoint not set. Policy checks need both (TRACCIA_API_KEY and TRACCIA_ENDPOINT, or init()).',
     );
   }
-  const agentId = getAgentId() || process.env.TRACCIA_AGENT_ID;
+  const agentId = resolveAgentId();
   if (!agentId) {
     throw new GovernanceConfigError('No agentId on init, govern(), or TRACCIA_AGENT_ID. Policy checks need one.');
   }
@@ -410,27 +469,20 @@ export async function checkPolicy(input: {
     });
   }
   if (decision.effect === 'deny') {
-    throw new AgentBlockedError(blockedMessage(decision), {
+    const extras = {
       decisionId: decision.id as string | undefined,
       remainingBudgetUsd: decision.remaining_budget_usd as number | null,
       reasons: (decision.reasons as string[]) || [],
-    });
+    };
+    // Only obligations.idempotency_denied marks a repeat: `reasons` also holds Observe policies' reasons.
+    const obligations = (decision.obligations ?? {}) as Record<string, unknown>;
+    const denied = obligations.idempotency_denied;
+    if ((IDEMPOTENCY_DENY_REASONS as readonly unknown[]).includes(denied)) {
+      throw new IdempotencyRepeatError(blockedMessage(decision), { ...extras, reason: denied as IdempotencyDenyReason });
+    }
+    throw new AgentBlockedError(blockedMessage(decision), extras);
   }
   return decision;
-}
-
-/**
- * How a governed call ended, for settling its reservation. When `actualUsd` is missing, the
- * server prices the call from `model`, `vendor` and the token counts; with none of them it
- * releases the reservation.
- */
-export interface SettleOptions {
-  release?: boolean;
-  actualUsd?: number;
-  model?: string;
-  vendor?: string;
-  inputTokens?: number;
-  outputTokens?: number;
 }
 
 /**
@@ -447,43 +499,125 @@ export function reservedUsd(decision: Record<string, unknown> | undefined): numb
   return typeof reserved === 'number' ? reserved : undefined;
 }
 
+export const SETTLE_FAILED_ATTRIBUTE = 'traccia.idempotency.settle_failed';
+export const DOWNSTREAM_KEY_ATTRIBUTE = 'traccia.idempotency.downstream_key';
+
+/** How a tool call's idempotency reservation is settled. */
+export const OUTCOME_COMMIT = 'commit';
+export const OUTCOME_RELEASE = 'release';
+export const OUTCOME_UNCONFIRMED = 'unconfirmed';
+export const OUTCOME_ABANDON = 'abandon';
+export const OUTCOMES = [OUTCOME_COMMIT, OUTCOME_RELEASE, OUTCOME_UNCONFIRMED, OUTCOME_ABANDON] as const;
+export type IdempotencyOutcome = (typeof OUTCOMES)[number];
+
+function stampSettleFailed(): void {
+  getCurrentSpan()?.setAttribute(SETTLE_FAILED_ATTRIBUTE, true);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A settle the server answered but did not apply: a 4xx, or a 2xx whose JSON body has `ok: false`. */
+function settleLost(status: number | undefined, data: unknown): boolean {
+  if (status !== undefined && status >= 400 && status < 500) {
+    return true;
+  }
+  return isRecord(data) && data.ok === false; // a body that is not JSON counts as applied
+}
+
+/**
+ * How a governed call ended, for settling its reservation. When `actualUsd` is missing, the
+ * server prices the call from `model`, `vendor` and the token counts; with none of them it
+ * releases the reservation. An LLM settle passes `release`; a tool call passes its `outcome`.
+ */
+export type SettleOptions = {
+  actualUsd?: number;
+  model?: string;
+  vendor?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+} & (
+  | { release?: boolean; outcome?: undefined }
+  | { outcome: IdempotencyOutcome; release?: undefined }
+);
+
+/** Settle the USD and/or idempotency key the check reserved, by `outcome`. */
 export async function settlePolicy(
   decision: Record<string, unknown> | undefined,
   opts: SettleOptions = {},
 ): Promise<void> {
-  const reserved = (decision?.obligations as Record<string, unknown> | undefined)?.reserved_usd;
-  if (reserved == null) {
+  const obligations = decision?.obligations as Record<string, unknown> | undefined;
+  const reserved = obligations?.reserved_usd;
+  const idempotency = isRecord(obligations?.idempotency) ? obligations.idempotency : undefined;
+  if (reserved == null && !idempotency) {
     return;
   }
   // The reservation belongs to the account and agent its check used, so settle there. This
   // also keeps a settle that starts after stopTracing() cleared the init() credentials working.
   const bound = decision ? checkCredentials.get(decision) : undefined;
   const { apiKey, endpoint } = bound ?? resolveClientCredentials();
-  const agentId = bound?.agentId || getAgentId() || process.env.TRACCIA_AGENT_ID;
+  const agentId = bound?.agentId || resolveAgentId();
   if (!apiKey || !endpoint || !agentId) {
+    if (idempotency) {
+      stampSettleFailed();
+    }
     return;
   }
+  const outcome: IdempotencyOutcome = opts.outcome ?? (opts.release ? OUTCOME_RELEASE : OUTCOME_COMMIT);
   const span = getCurrentSpan();
-  try {
-    const base = deriveBaseUrl(endpoint);
-    await httpClient.post(
-      `${base}${SETTLE_PATH}`,
-      {
-        agent_id: agentId,
-        trace_id: asOtelHex(span?.context?.traceId, 32),
-        reserved_usd: reserved,
-        actual_usd: opts.actualUsd,
-        release: Boolean(opts.release),
-        model: opts.model,
-        vendor: opts.vendor,
-        input_tokens: opts.inputTokens,
-        output_tokens: opts.outputTokens,
-      },
-      { headers: { Authorization: `Bearer ${apiKey}` } },
-    );
-  } catch {
-    // settle is best-effort
+  const body: Record<string, unknown> = {
+    agent_id: agentId,
+    trace_id: asOtelHex(span?.context?.traceId, 32),
+    reserved_usd: reserved,
+    actual_usd: opts.actualUsd,
+    release: outcome !== OUTCOME_COMMIT,
+    model: opts.model,
+    vendor: opts.vendor,
+    input_tokens: opts.inputTokens,
+    output_tokens: opts.outputTokens,
+  };
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  if (!idempotency) {
+    try {
+      const base = deriveBaseUrl(endpoint);
+      await httpClient.post(`${base}${SETTLE_PATH}`, body, { headers });
+    } catch {
+      // settle is best-effort
+    }
+    return;
   }
+  // No answer or a 5xx is tried once more; a 4xx or {"ok": false} is lost. Failures are stamped, not thrown.
+  if (reserved == null) {
+    delete body.reserved_usd;
+  }
+  body.idempotency = { ...idempotency, outcome };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let status: number | undefined;
+    let data: unknown;
+    try {
+      const base = deriveBaseUrl(endpoint);
+      const response = await httpClient.post(`${base}${SETTLE_PATH}`, body, { headers });
+      status = response?.status;
+      data = response?.data;
+    } catch (error) {
+      status = axios.isAxiosError(error) ? error.response?.status : undefined;
+      data = axios.isAxiosError(error) ? error.response?.data : undefined;
+      if (status === undefined) {
+        continue; // no answer: try again
+      }
+    }
+    if (status !== undefined && status >= 500) {
+      continue;
+    }
+    if (settleLost(status, data)) {
+      console.warn(`[traccia.governance] idempotency settle was not applied (HTTP ${status})`);
+      stampSettleFailed();
+    }
+    return;
+  }
+  console.warn('[traccia.governance] idempotency settle failed after two attempts');
+  stampSettleFailed();
 }
 
 /**
@@ -741,14 +875,33 @@ export async function drainOpenCalls(timeoutMs = SHUTDOWN_SETTLE_TIMEOUT_MS): Pr
   }
 }
 
+/** A tool check's idempotency: the call key (with its offline fallback and re-check flag), or why there is none. */
+type ToolCheckIdempotency = { unkeyable: string } | { key: string; fallbackKey?: string; recheck?: boolean };
+
+function idempotencyWire(idempotency: ToolCheckIdempotency): Record<string, unknown> {
+  if ('unkeyable' in idempotency) return { unkeyable: idempotency.unkeyable };
+  const wire: Record<string, unknown> = { key: idempotency.key };
+  if (idempotency.fallbackKey !== undefined) wire.fallback_key = idempotency.fallbackKey;
+  if (idempotency.recheck) wire.recheck = true;
+  return wire;
+}
+
+/** Where an idempotent call's settings came from: the dashboard ('ui') or the tool's own options ('code'). */
+export type IdempotencySource = 'ui' | 'code';
+
+/** Check a tool call; `idempotency` marks it idempotent, `inCode` says it is marked so in code. */
 export async function enforceToolCall(
   name: string,
   args: Record<string, unknown> = {},
+  idempotency?: ToolCheckIdempotency,
+  scope?: 'agent' | 'workspace',
+  source: IdempotencySource = 'code',
+  inCode = false,
 ): Promise<Record<string, unknown> | undefined> {
   if (!pepEnabled()) {
     return undefined;
   }
-  const context: Record<string, unknown> = { input: args, tool_name: name };
+  const context: Record<string, unknown> = { input: jsonSafe(args), tool_name: name };
   const freshness = freshnessContext(resourceId(args));
   if (freshness.length) {
     context.freshness = freshness;
@@ -757,8 +910,194 @@ export async function enforceToolCall(
   if (id) {
     context.customer_id = id;
   }
-  return checkPolicy({
-    action: { type: 'tool_call', name },
-    context,
-  });
+  const action: Record<string, unknown> = { type: 'tool_call', name };
+  if (idempotency !== undefined) {
+    action.idempotent = true;
+    context.idempotency = { ...idempotencyWire(idempotency), source };
+    if (inCode) (context.idempotency as Record<string, unknown>).in_code = true;
+    if (scope === 'workspace') action.idempotency_scope = 'workspace';
+  }
+  return checkPolicy({ action, context });
+}
+
+/** An idempotent tool's settings, resolved once when the tool is wrapped (see `govern`). */
+export interface IdempotencyConfig {
+  keyFields?: string[];
+  keyTypes?: Record<string, KeyType>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  keyExtra?: (this: any, ...args: any[]) => unknown;
+  unconfirmedOn?: (error: unknown) => boolean;
+  releaseOn?: (error: unknown) => boolean;
+  releaseUnconfirmed: boolean;
+  scope: 'agent' | 'workspace';
+  inFlightWaitMs: number;
+  /** Why no call can be keyed: the dashboard's settings do not fit this tool. */
+  unkeyable?: string;
+  /** `keyFields` came from the dashboard: a call missing a required one cannot be keyed. */
+  keyFieldsFromUi?: boolean;
+}
+
+/** One call of an idempotent tool. */
+export interface IdempotentToolCall {
+  config: IdempotencyConfig;
+  /** Where `config` came from: 'ui' when the dashboard's settings apply (default 'code'). */
+  source?: IdempotencySource;
+  /** The tool is marked idempotent in code, whatever `source` says (default false). */
+  inCode?: boolean;
+  /** Refuse a returned generator (default true; false for a tool only the dashboard lists). */
+  refuseGenerators?: boolean;
+  /** The arguments the key is derived from, key types already applied; an `Unkeyable` when there are none. */
+  keyArguments: Record<string, unknown> | Unkeyable;
+  /** `config.keyExtra` bound to this call's `this` and arguments. */
+  extra?: () => unknown;
+}
+
+/** The key for this call, or why it has none. Only the reason, never an error message, goes on the wire. */
+function keyFor(name: string, call: IdempotentToolCall): string | Unkeyable {
+  if (call.config.unkeyable !== undefined) {
+    return new Unkeyable(call.config.unkeyable);
+  }
+  const material = call.keyArguments;
+  if (material instanceof Unkeyable) {
+    return material;
+  }
+  let extra: unknown;
+  if (call.extra) {
+    try {
+      extra = call.extra();
+    } catch (error) {
+      return unkeyableFrom(error, 'computing keyExtra');
+    }
+  }
+  try {
+    // A workspace-scoped key leaves the agent out, so every agent derives the same one.
+    const agent = call.config.scope === 'workspace' ? undefined : resolveAgentId();
+    return deriveKey(agent, name, material, call.config.keyFields, extra);
+  } catch (error) {
+    return error instanceof Unkeyable ? error : unkeyableFrom(error, 'keying arguments');
+  }
+}
+
+/** The per-attempt key the check handed back, else `offline`; an unanswered check blocks the call. */
+function resolveDownstreamKey(decision: Record<string, unknown> | undefined, offline: string): string {
+  const obligations = decision?.obligations as Record<string, unknown> | undefined;
+  if (unanswered(decision) || obligations?.[DOWNSTREAM_KEY_UNKNOWN] === true) {
+    throw new AgentBlockedError(
+      "Policy check could not complete, so this idempotent call's downstream key is unknown. " +
+        'Blocking instead of sending a key Traccia may have replaced.',
+      { reasons: [...((decision?.reasons as string[] | undefined) ?? []), DOWNSTREAM_KEY_UNKNOWN] },
+    );
+  }
+  const fromCheck = obligations?.idempotency_downstream_key;
+  const key = typeof fromCheck === 'string' && KEY_PATTERN.test(fromCheck) ? fromCheck : offline;
+  getCurrentSpan()?.setAttribute(DOWNSTREAM_KEY_ATTRIBUTE, key);
+  return key;
+}
+
+export const DOWNSTREAM_KEY_UNKNOWN = 'idempotency_downstream_key_unknown';
+const UNANSWERED_REASONS = new Set(['check_error', 'check_http_error']);
+
+/** Whether the decision is the fail-open allow given when Traccia did not answer. */
+function unanswered(decision: Record<string, unknown> | undefined): boolean {
+  if (!decision || 'id' in decision || !Array.isArray(decision.reasons)) return false;
+  return (decision.reasons as unknown[]).some((reason) => UNANSWERED_REASONS.has(reason as string));
+}
+
+/** `idk1_` + HMAC-SHA256(API key, call key), so a receiver cannot guess the arguments; the call key without an API key. */
+function offlineDownstreamKey(callKey: string): string {
+  let apiKey: string | undefined;
+  try {
+    apiKey = resolveClientCredentials().apiKey;
+  } catch {
+    apiKey = undefined;
+  }
+  if (!apiKey) return callKey;
+  return KEY_PREFIX + createHmac('sha256', apiKey).update(callKey, 'utf8').digest('hex');
+}
+
+/** Settle a tool call; a settle error never replaces the tool's result or error. */
+async function settleQuietly(decision: Record<string, unknown> | undefined, outcome: IdempotencyOutcome): Promise<void> {
+  try {
+    await settlePolicy(decision, { outcome });
+  } catch {
+    // swallowed: the tool's own outcome wins
+  }
+}
+
+const settledByTool = new WeakSet<object>();
+
+/** Release for a definite failure (see `isUnconfirmed`), else unconfirmed, or abandon with releaseUnconfirmed. */
+function failureOutcome(error: unknown, config: IdempotencyConfig | undefined): IdempotencyOutcome {
+  let maybeDone: boolean;
+  try {
+    maybeDone = settledByTool.has(error as object) || isUnconfirmed(error, config?.unconfirmedOn, config?.releaseOn);
+  } catch {
+    maybeDone = true;
+  }
+  // An error leaving an inner tool says nothing definite about the tools around it.
+  if (error !== null && (typeof error === 'object' || typeof error === 'function')) settledByTool.add(error);
+  if (!maybeDone) return OUTCOME_RELEASE;
+  return config?.releaseUnconfirmed ? OUTCOME_ABANDON : OUTCOME_UNCONFIRMED;
+}
+
+/** Check, run, then settle (awaited, so an immediate retry is never in flight); errors are rethrown. */
+export async function governedToolCall<T>(
+  name: string,
+  args: Record<string, unknown>,
+  idempotency: IdempotentToolCall | undefined,
+  run: () => T | PromiseLike<T>,
+): Promise<T> {
+  let decision: Record<string, unknown> | undefined;
+  let callKey: string | undefined;
+  let downstreamKey: string | undefined;
+  let unkeyable: Unkeyable | undefined;
+  if (!idempotency) {
+    decision = await enforceToolCall(name, args);
+  } else {
+    const { config } = idempotency;
+    const source = idempotency.source ?? 'code';
+    const inCode = idempotency.inCode ?? false;
+    const keyed = keyFor(name, idempotency);
+    if (keyed instanceof Unkeyable) {
+      unkeyable = keyed;
+      decision = await enforceToolCall(name, args, { unkeyable: keyed.message }, config.scope, source, inCode);
+    } else {
+      const key = keyed;
+      callKey = key;
+      // A tool calling itself with the same key must not wait out its own reservation.
+      const reentrant = isRunning(key);
+      const offline = offlineDownstreamKey(key);
+      const check: { key: string; fallbackKey?: string } = offline === key ? { key } : { key, fallbackKey: offline };
+      decision = await checkWaitingInFlight(
+        // Re-checks are flagged so the server does not count them as new calls.
+        (recheck) =>
+          enforceToolCall(name, args, recheck ? { ...check, recheck: true } : check, config.scope, source, inCode),
+        reentrant ? 0 : config.inFlightWaitMs,
+      );
+      downstreamKey = resolveDownstreamKey(decision, offline);
+    }
+  }
+  const bindValue = downstreamKey ?? unkeyable;
+  let result: T;
+  try {
+    if (bindValue === undefined) {
+      result = await run();
+    } else {
+      const call: ActiveCall | undefined = callKey === undefined ? undefined : { key: callKey, running: true };
+      try {
+        result = await bindKey(bindValue, run, call);
+        const tag = Object.prototype.toString.call(result) as string;
+        if (idempotency?.refuseGenerators !== false && (tag === '[object Generator]' || tag === '[object AsyncGenerator]')) {
+          throw new TypeError('idempotent tools cannot return generators in v1');
+        }
+      } finally {
+        if (call) call.running = false;
+      }
+    }
+  } catch (error) {
+    await settleQuietly(decision, failureOutcome(error, idempotency?.config));
+    throw error;
+  }
+  await settleQuietly(decision, OUTCOME_COMMIT);
+  return result;
 }
