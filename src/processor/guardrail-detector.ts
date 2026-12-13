@@ -4,10 +4,11 @@
  * 
  * Per-span findings are written as attributes on each span that produces them.
  * The aggregated summary (detected, missing, capabilities) is written onto the
- * root span when it ends -- by that point all child spans have already been
- * processed, so the full picture is available.
+ * local root span when it ends -- by that point all child spans have already
+ * been processed, so the full picture is available.
  * 
- * State is scoped by trace_id, making this safe for concurrent runs.
+ * State is scoped by trace ID and local request root ID, finalized entries are
+ * cleared immediately, and active/grace state is bounded by both size and TTL.
  */
 
 import { ISpan, ISpanProcessor } from "../types";
@@ -16,25 +17,28 @@ import {
   evaluateRun,
 } from "../guardrails";
 import { detectAll } from "../guardrails/detectors";
-import { REDACTION_APPLIED, redactString, redactValue } from "../redaction";
 
 export interface GuardrailDetectorOptions {
   heuristicsEnabled?: boolean;
+  /** Maximum number of active/finalized trace entries kept in memory (default: 10000). */
+  maxTraces?: number;
+  /** Time limit in milliseconds for retaining incomplete or finalized trace entries (default: 1 hour). */
+  traceTtlMs?: number;
 }
 
 function isLocalRootSpan(span: ISpan): boolean {
-  if ((span as any).isLocalRoot !== undefined) {
-    return Boolean((span as any).isLocalRoot);
+  if (span.isLocalRoot !== undefined) {
+    return Boolean(span.isLocalRoot);
   }
-  const parentSpanId = span.parentSpanId ?? (span as any).parent_span_id;
+  const parentSpanId = span.parentSpanId ?? (span as unknown as { parent_span_id?: string }).parent_span_id;
   if (!parentSpanId) {
     return true;
   }
   return Boolean(
     span.isRemoteParent ??
-    (span as any).parentSpanContext?.isRemote ??
-    (span as any).otelSpan?.parentSpanContext?.isRemote ??
-    (span as any).parentContext?.isRemote
+    span.parentSpanContext?.isRemote ??
+    (span as unknown as { otelSpan?: { parentSpanContext?: { isRemote?: boolean } } }).otelSpan?.parentSpanContext?.isRemote ??
+    (span as unknown as { parentContext?: { isRemote?: boolean } }).parentContext?.isRemote
   );
 }
 
@@ -42,19 +46,42 @@ interface TraceState {
   spanAttrs: Record<string, unknown>[];
   spanIds: (string | null)[];
   findings: GuardrailFindingWithMeta[];
-  rootSpan?: ISpan;
-  rootEnded?: boolean;
+  updatedAt: number;
 }
 
 export class GuardrailDetectorProcessor implements ISpanProcessor {
-  private heuristicsEnabled: boolean;
-  private traces: Map<string, TraceState> = new Map();
+  private static readonly DEFAULT_MAX_TRACES = 10000;
+  private static readonly DEFAULT_TRACE_TTL_MS = 60 * 60 * 1000;
 
-  constructor(options?: GuardrailDetectorOptions) {
+  private heuristicsEnabled: boolean;
+  private maxTraces: number;
+  private traceTtlMs: number;
+  private traces: Map<string, TraceState> = new Map();
+  private finalizedTraces: Map<string, number> = new Map();
+
+  public constructor(options?: GuardrailDetectorOptions) {
     this.heuristicsEnabled = options?.heuristicsEnabled ?? true;
+    this.maxTraces = options?.maxTraces ?? GuardrailDetectorProcessor.DEFAULT_MAX_TRACES;
+    this.traceTtlMs = options?.traceTtlMs ?? GuardrailDetectorProcessor.DEFAULT_TRACE_TTL_MS;
   }
 
-  onEnd(span: ISpan): void {
+  /**
+   * Return number of active in-flight trace entries currently in memory.
+   */
+  public getTraceCount(): number {
+    this.pruneExpired(Date.now());
+    return this.traces.size;
+  }
+
+  /**
+   * Return number of recently finalized grace-period entries currently in memory.
+   */
+  public getFinalizedCount(): number {
+    this.pruneExpired(Date.now());
+    return this.finalizedTraces.size;
+  }
+
+  public onEnd(span: ISpan): void {
     try {
       const attrs = span.attributes;
       const spanId = span.context.spanId;
@@ -84,22 +111,37 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         }
       }
 
-      let state = this.traces.get(traceId);
-      if (!state) {
-        state = { spanAttrs: [], spanIds: [], findings: [] };
-        this.traces.set(traceId, state);
+      const now = Date.now();
+      this.pruneExpired(now);
+
+      const isRoot = isLocalRootSpan(span);
+      const scopeKey = span.localRootSpanId ? `${traceId}:${span.localRootSpanId}` : traceId;
+
+      // If the local root already finalized (and may have been exported), keep late findings
+      // on this child span without recreating retained trace state or mutating the old root.
+      if (!isRoot && this.finalizedTraces.has(scopeKey)) {
+        return;
       }
+
+      let state = this.traces.get(scopeKey);
+      if (!state) {
+        this.evictIfFull(this.traces, this.maxTraces);
+        state = { spanAttrs: [], spanIds: [], findings: [], updatedAt: now };
+        this.traces.set(scopeKey, state);
+      } else {
+        // Refresh LRU order and update timestamp
+        this.traces.delete(scopeKey);
+        state.updatedAt = now;
+        this.traces.set(scopeKey, state);
+      }
+
       state.spanAttrs.push(attrs);
       state.spanIds.push(spanId);
       state.findings.push(...findings);
 
-      const isRoot = isLocalRootSpan(span);
       if (isRoot) {
-        state.rootSpan = span;
-        state.rootEnded = true;
-        this.writeSummary(span, traceId);
-      } else if (state.rootEnded && state.rootSpan) {
-        this.writeSummary(state.rootSpan, traceId);
+        this.writeSummary(span, scopeKey);
+        this.markFinalized(scopeKey, now);
       }
     } catch (exc) {
       console.warn(
@@ -108,11 +150,51 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
     }
   }
 
-  private writeSummary(span: ISpan, traceId: string): void {
-    const state = this.traces.get(traceId);
+  private pruneExpired(now: number): void {
+    for (const [key, state] of this.traces.entries()) {
+      if (now - state.updatedAt > this.traceTtlMs) {
+        this.traces.delete(key);
+      } else {
+        break;
+      }
+    }
+    for (const [key, finalizedAt] of this.finalizedTraces.entries()) {
+      if (now - finalizedAt > this.traceTtlMs) {
+        this.finalizedTraces.delete(key);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private evictIfFull<V>(map: Map<string, V>, limit: number): void {
+    if (limit <= 0) {
+      map.clear();
+      return;
+    }
+    while (map.size >= limit) {
+      const oldestKey = map.keys().next().value as string | undefined;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
+  private markFinalized(scopeKey: string, now: number): void {
+    this.finalizedTraces.delete(scopeKey);
+    this.evictIfFull(this.finalizedTraces, this.maxTraces);
+    if (this.maxTraces > 0) {
+      this.finalizedTraces.set(scopeKey, now);
+    }
+  }
+
+  private writeSummary(span: ISpan, scopeKey: string): void {
+    const state = this.traces.get(scopeKey);
     if (!state) {
       return;
     }
+
+    // Clear completed entry immediately once summary is finalized
+    this.traces.delete(scopeKey);
 
     try {
       const summary = evaluateRun({
@@ -122,7 +204,7 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         heuristicsEnabled: this.heuristicsEnabled,
       });
 
-      let summaryJson = JSON.stringify({
+      const summaryJson = JSON.stringify({
         detected_categories: summary.detected_categories,
         triggered_categories: summary.triggered_categories,
         missing_categories: summary.missing_categories.map((m) => ({
@@ -136,44 +218,14 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         limitations: summary.limitations,
       });
 
-      const isAlreadyRedacted = Boolean(span.attributes?.[REDACTION_APPLIED]);
-      const rawFindings = isAlreadyRedacted
-        ? (redactValue(state.findings, { sensitive: true }) as GuardrailFindingWithMeta[])
-        : state.findings;
-
-      let findingsJson = rawFindings.length > 0
-        ? JSON.stringify(rawFindings.map((f) => ({ ...f })))
-        : undefined;
-
-      if (isAlreadyRedacted) {
-        summaryJson = redactString(summaryJson);
-        if (findingsJson) {
-          findingsJson = redactString(findingsJson);
-        }
-      }
-
       span.setAttribute("guardrail.summary", summaryJson);
       span.setAttribute("guardrail.summary.detected_categories", summary.detected_categories);
       span.setAttribute("guardrail.summary.missing_count", summary.missing_categories.length);
       span.setAttribute("guardrail.summary.coverage_confidence", summary.coverage_confidence);
 
-      if (span.attributes) {
-        span.attributes["guardrail.summary"] = summaryJson;
-        span.attributes["guardrail.summary.detected_categories"] = summary.detected_categories;
-        span.attributes["guardrail.summary.missing_count"] = summary.missing_categories.length;
-        span.attributes["guardrail.summary.coverage_confidence"] = summary.coverage_confidence;
-        if (isAlreadyRedacted) {
-          span.attributes[REDACTION_APPLIED] = true;
-        }
-      }
-
-      if (findingsJson) {
-        span.setAttribute("guardrail.findings", findingsJson);
-        span.setAttribute("guardrail.finding.count", rawFindings.length);
-        if (span.attributes) {
-          span.attributes["guardrail.findings"] = findingsJson;
-          span.attributes["guardrail.finding.count"] = rawFindings.length;
-        }
+      if (state.findings.length > 0) {
+        span.setAttribute("guardrail.findings", JSON.stringify(state.findings.map((f) => ({ ...f }))));
+        span.setAttribute("guardrail.finding.count", state.findings.length);
       }
     } catch (exc) {
       console.warn(
@@ -182,10 +234,12 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
     }
   }
 
-  shutdown(): void {
+  public shutdown(): void {
     this.traces.clear();
+    this.finalizedTraces.clear();
   }
 
-  forceFlush(_timeout?: number): void {
+  public forceFlush(_timeout?: number): void {
+    // No-op - guardrails are computed on span end, not batched
   }
 }

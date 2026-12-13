@@ -1,6 +1,8 @@
 import { GuardrailDetectorProcessor } from '../processor/guardrail-detector';
+import { BatchSpanProcessor } from '../processor/batch-processor';
 import { TracerProvider } from '../tracer/provider';
 import { REDACTION_APPLIED } from '../redaction';
+import { ISpan, ISpanExporter } from '../types';
 
 describe('Guardrail aggregation on trace roots (TRC-295)', () => {
   it('retains child aggregation until root ends and exports summary on root only', () => {
@@ -64,55 +66,62 @@ describe('Guardrail aggregation on trace roots (TRC-295)', () => {
     expect(rootFindings[0].category).toBe('moderation');
   });
 
-  it('accommodates late children arriving after root ended', () => {
-    const processor = new GuardrailDetectorProcessor({ heuristicsEnabled: true });
-    const traceId = 'trace-late-child';
-
-    const rootSpan: any = {
-      attributes: {
-        'agent.name': 'root-agent',
+  it('keeps late findings on the child when root is flushed to exporter before child finishes', async () => {
+    const exportedSnapshots: Array<{ name: string; spanId: string; attributes: Record<string, unknown> }> = [];
+    const exporter: ISpanExporter = {
+      export: async (spans: ISpan[]) => {
+        for (const s of spans) {
+          exportedSnapshots.push({
+            name: s.name,
+            spanId: s.context.spanId,
+            attributes: JSON.parse(JSON.stringify(s.attributes)),
+          });
+        }
+        return true;
       },
-      setAttribute(key: string, value: any) {
-        this.attributes[key] = value;
-      },
-      context: {
-        traceId,
-        spanId: 'root-span-999',
-        traceState: undefined,
-      },
-      parentSpanId: undefined,
+      shutdown: async () => {},
     };
 
-    const lateChildSpan: any = {
-      attributes: {
-        'llm.model': 'gpt-4o',
-        'llm.finish_reason': 'content_filter',
-      },
-      setAttribute(key: string, value: any) {
-        this.attributes[key] = value;
-      },
-      context: {
-        traceId,
-        spanId: 'child-span-late',
-        traceState: undefined,
-      },
-      parentSpanId: 'root-span-999',
-    };
+    const provider = new TracerProvider();
+    const detector = new GuardrailDetectorProcessor({ heuristicsEnabled: true });
+    const batchProcessor = new BatchSpanProcessor({ exporter, scheduleDelayMs: 60000 });
+    provider.addSpanProcessor(detector);
+    provider.addSpanProcessor(batchProcessor);
 
-    processor.onEnd(rootSpan);
+    try {
+      const tracer = provider.getTracer('late-export-test');
+      const rootSpan = tracer.startSpan('root-agent');
+      const lateChildSpan = tracer.startSpan('late-llm-call', { parent: rootSpan });
 
-    const initialSummary = JSON.parse(rootSpan.attributes['guardrail.summary']);
-    expect(initialSummary.detected_categories).not.toContain('moderation');
+      // Root ends and is flushed/exported before the late child finishes
+      rootSpan.end();
+      await provider.forceFlush();
 
-    processor.onEnd(lateChildSpan);
+      expect(exportedSnapshots).toHaveLength(1);
+      expect(exportedSnapshots[0].spanId).toBe(rootSpan.context.spanId);
+      const exportedRootSummary = JSON.parse(exportedSnapshots[0].attributes['guardrail.summary'] as string);
+      expect(exportedRootSummary.detected_categories).not.toContain('moderation');
+      expect(detector.getTraceCount()).toBe(0);
 
-    expect(lateChildSpan.attributes['guardrail.summary']).toBeUndefined();
-    expect(lateChildSpan.attributes['guardrail.finding.count']).toBe(1);
+      // Late child finishes after root was already exported
+      lateChildSpan.setAttribute('llm.model', 'gpt-4o');
+      lateChildSpan.setAttribute('llm.finish_reason', 'content_filter');
+      lateChildSpan.end();
+      await provider.forceFlush();
 
-    const updatedSummary = JSON.parse(rootSpan.attributes['guardrail.summary']);
-    expect(updatedSummary.detected_categories).toContain('moderation');
-    expect(rootSpan.attributes['guardrail.summary.detected_categories']).toContain('moderation');
-    expect(rootSpan.attributes['guardrail.finding.count']).toBe(1);
+      expect(exportedSnapshots).toHaveLength(2);
+      const exportedChild = exportedSnapshots[1];
+      expect(exportedChild.spanId).toBe(lateChildSpan.context.spanId);
+      expect(exportedChild.attributes['guardrail.summary']).toBeUndefined();
+      expect(exportedChild.attributes['guardrail.finding.count']).toBe(1);
+      const childFindings = JSON.parse(exportedChild.attributes['guardrail.findings'] as string);
+      expect(childFindings).toHaveLength(1);
+      expect(childFindings[0].category).toBe('moderation');
+      expect(childFindings[0].status).toBe('triggered');
+      expect(detector.getTraceCount()).toBe(0);
+    } finally {
+      await provider.shutdown();
+    }
   });
 
   it('aggregates findings from multiple children without tracestate', () => {
@@ -167,7 +176,7 @@ describe('Guardrail aggregation on trace roots (TRC-295)', () => {
     expect(root.attributes['guardrail.finding.count']).toBe(2);
   });
 
-  it('does not reinsert raw PII when late child arrives after root has been redacted', () => {
+  it('does not reinsert raw PII into an already-redacted root when late child arrives', () => {
     const processor = new GuardrailDetectorProcessor({ heuristicsEnabled: true });
     const traceId = 'trace-late-child-pii';
 
@@ -215,11 +224,13 @@ describe('Guardrail aggregation on trace roots (TRC-295)', () => {
 
     processor.onEnd(lateChildSpan);
 
-    expect(rootSpan.attributes['guardrail.findings']).toBeDefined();
-    const findingsJson = rootSpan.attributes['guardrail.findings'];
-    expect(findingsJson).not.toContain('john.doe@example.com');
-    expect(findingsJson).toContain('[REDACTED_EMAIL]');
+    // Root summary remains finalized and free of late child raw PII
+    expect(JSON.stringify(rootSpan.attributes)).not.toContain('john.doe@example.com');
     expect(rootSpan.attributes[REDACTION_APPLIED]).toBe(true);
+    // Late child retains its own findings
+    expect(lateChildSpan.attributes['guardrail.finding.count']).toBeGreaterThan(0);
+    expect(lateChildSpan.attributes['guardrail.findings']).toBeDefined();
+    expect(processor.getTraceCount()).toBe(0);
   });
 
   it('aggregates guardrails onto local root spans with remote parents', () => {
@@ -301,5 +312,109 @@ describe('Guardrail aggregation on trace roots (TRC-295)', () => {
     expect(rootSpan.attributes['guardrail.summary']).toBeDefined();
     const summary = JSON.parse(rootSpan.attributes['guardrail.summary'] as string);
     expect(summary.detected_categories).toContain('moderation');
+    expect(processor.getTraceCount()).toBe(0);
+  });
+
+  it('clears completed entries on finalization and enforces size and TTL eviction limits', () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+    try {
+      const processor = new GuardrailDetectorProcessor({
+        heuristicsEnabled: true,
+        maxTraces: 2,
+        traceTtlMs: 1000,
+      });
+
+      const makeChild = (traceId: string, spanId: string, localRootSpanId: string): any => ({
+        attributes: { 'llm.model': 'gpt-4o' },
+        setAttribute(key: string, value: any) {
+          this.attributes[key] = value;
+        },
+        context: { traceId, spanId },
+        parentSpanId: localRootSpanId,
+        localRootSpanId,
+      });
+
+      const makeRoot = (traceId: string, spanId: string): any => ({
+        attributes: {},
+        setAttribute(key: string, value: any) {
+          this.attributes[key] = value;
+        },
+        context: { traceId, spanId },
+        parentSpanId: undefined,
+        isLocalRoot: true,
+        localRootSpanId: spanId,
+      });
+
+      // Completed trace is cleared immediately on finalization
+      processor.onEnd(makeChild('t-complete', 'c1', 'r1'));
+      expect(processor.getTraceCount()).toBe(1);
+      processor.onEnd(makeRoot('t-complete', 'r1'));
+      expect(processor.getTraceCount()).toBe(0);
+      expect(processor.getFinalizedCount()).toBe(1);
+
+      // Incomplete traces are capped by maxTraces (size limit)
+      processor.onEnd(makeChild('t-open-1', 'c1', 'r-open-1'));
+      processor.onEnd(makeChild('t-open-2', 'c2', 'r-open-2'));
+      expect(processor.getTraceCount()).toBe(2);
+      processor.onEnd(makeChild('t-open-3', 'c3', 'r-open-3'));
+      expect(processor.getTraceCount()).toBe(2);
+
+      // Incomplete and finalized entries expire after traceTtlMs (time limit)
+      jest.advanceTimersByTime(1500);
+      expect(processor.getTraceCount()).toBe(0);
+      expect(processor.getFinalizedCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keys aggregation by trace ID and local request root ID so concurrent requests never mix findings', () => {
+    const provider = new TracerProvider();
+    const processor = new GuardrailDetectorProcessor({ heuristicsEnabled: true });
+    provider.addSpanProcessor(processor);
+
+    const tracer = provider.getTracer('concurrent-local-root');
+    const sharedTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const remoteContext = {
+      traceId: sharedTraceId,
+      spanId: '00f067aa0ba902b7',
+      traceFlags: 1,
+      isRemote: true,
+    };
+
+    const rootA = tracer.startSpan('request-A', { parentContext: remoteContext });
+    const rootB = tracer.startSpan('request-B', { parentContext: remoteContext });
+
+    expect(rootA.localRootSpanId).toBe(rootA.context.spanId);
+    expect(rootB.localRootSpanId).toBe(rootB.context.spanId);
+    expect(rootA.localRootSpanId).not.toBe(rootB.localRootSpanId);
+
+    const childA = tracer.startSpan('child-A', {
+      parent: rootA,
+      attributes: {
+        'span.type': 'guardrail',
+        'guardrail.name': 'moderation_check',
+        'guardrail.category': 'moderation',
+        'guardrail.triggered': true,
+      },
+    });
+    expect(childA.localRootSpanId).toBe(rootA.context.spanId);
+    childA.end();
+
+    // Request B ends without any guardrail findings and must not inherit Request A's findings
+    rootB.end();
+    expect(rootB.attributes['guardrail.findings']).toBeUndefined();
+    expect(rootB.attributes['guardrail.finding.count']).toBeUndefined();
+    const summaryB = JSON.parse(rootB.attributes['guardrail.summary'] as string);
+    expect(summaryB.detected_categories).not.toContain('moderation');
+
+    // Request A ends and receives only its own findings
+    rootA.end();
+    expect(rootA.attributes['guardrail.finding.count']).toBe(1);
+    const summaryA = JSON.parse(rootA.attributes['guardrail.summary'] as string);
+    expect(summaryA.detected_categories).toContain('moderation');
+    expect(processor.getTraceCount()).toBe(0);
   });
 });

@@ -34,9 +34,12 @@ export class Tracer implements ITracer {
     }
   ): ISpan {
     let activeContext = otelContext.active();
+    let isLocalRoot = false;
+    let localRootSpanId: string | undefined;
 
     if (options?.parentContext) {
       // Create a remote span context and set it as active
+      isLocalRoot = true;
       activeContext = trace.setSpanContext(activeContext, {
         traceId: options.parentContext.traceId,
         spanId: options.parentContext.spanId,
@@ -44,6 +47,9 @@ export class Tracer implements ITracer {
         isRemote: true
       });
     } else if (options?.parent) {
+      localRootSpanId =
+        options.parent.localRootSpanId ||
+        (options.parent.isLocalRoot ? options.parent.context.spanId : undefined);
       activeContext = trace.setSpanContext(activeContext, {
         traceId: options.parent.context.traceId,
         spanId: options.parent.context.spanId,
@@ -53,16 +59,22 @@ export class Tracer implements ITracer {
     } else if (options?.parent === null) {
       // Explicitly detach from current active span context
       activeContext = ROOT_CONTEXT;
+      isLocalRoot = true;
     } else {
       // Automatically pull parent from Traccia context if available
       const currentSpan = getCurrentSpan();
       if (currentSpan) {
+        localRootSpanId =
+          currentSpan.localRootSpanId ||
+          (currentSpan.isLocalRoot ? currentSpan.context.spanId : undefined);
         activeContext = trace.setSpanContext(activeContext, {
           traceId: currentSpan.context.traceId,
           spanId: currentSpan.context.spanId,
           traceFlags: currentSpan.context.traceFlags ?? 1,
           isRemote: false
         });
+      } else {
+        isLocalRoot = true;
       }
     }
 
@@ -74,6 +86,9 @@ export class Tracer implements ITracer {
     const parentContext = trace.getSpanContext(activeContext);
     const parentSpanId = parentContext?.spanId;
     const isRemoteParent = Boolean(parentContext?.isRemote);
+    if (parentSpanId === undefined) {
+      isLocalRoot = true;
+    }
     const parentSpanCtx: ISpanContext | undefined = parentContext
       ? {
           traceId: parentContext.traceId,
@@ -84,7 +99,17 @@ export class Tracer implements ITracer {
         }
       : undefined;
 
-    return new Span(name, otelSpan, this.provider, parentSpanId, options?.attributes, parentSpanCtx, isRemoteParent);
+    return new Span(
+      name,
+      otelSpan,
+      this.provider,
+      parentSpanId,
+      options?.attributes,
+      parentSpanCtx,
+      isRemoteParent,
+      isLocalRoot,
+      localRootSpanId,
+    );
   }
 
   /**

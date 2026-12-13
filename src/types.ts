@@ -41,6 +41,7 @@ export interface ISpan {
   parentSpanContext?: ISpanContext;
   isRemoteParent?: boolean;
   isLocalRoot?: boolean;
+  localRootSpanId?: string;
   attributes: Record<string, unknown>;
   events: SpanEvent[];
   status: SpanStatus;

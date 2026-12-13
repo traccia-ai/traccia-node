@@ -21,6 +21,8 @@ export class Span implements ISpan {
   public parentSpanId?: string;
   public parentSpanContext?: ISpanContext;
   public isRemoteParent?: boolean;
+  public isLocalRoot?: boolean;
+  public localRootSpanId?: string;
 
   private otelSpan: OTelSpan;
   private provider: TracerProvider;
@@ -34,6 +36,8 @@ export class Span implements ISpan {
     attributes?: Record<string, unknown>,
     parentSpanContext?: ISpanContext,
     isRemoteParent?: boolean,
+    isLocalRoot?: boolean,
+    localRootSpanId?: string,
   ) {
     this.name = name;
     this.otelSpan = otelSpan;
@@ -41,6 +45,8 @@ export class Span implements ISpan {
     this.parentSpanId = parentSpanId;
     this.parentSpanContext = parentSpanContext;
     this.isRemoteParent = isRemoteParent ?? Boolean((otelSpan as any)?.parentSpanContext?.isRemote ?? parentSpanContext?.isRemote);
+    this.isLocalRoot = isLocalRoot ?? (!parentSpanId || this.isRemoteParent);
+    this.localRootSpanId = localRootSpanId ?? (this.isLocalRoot ? otelSpan.spanContext().spanId : undefined);
     this.attributes = attributes ? { ...attributes } : {};
     this.startTimeNs = Math.floor((performance.timeOrigin + performance.now()) * 1_000_000);
   }
