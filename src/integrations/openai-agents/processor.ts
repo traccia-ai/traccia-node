@@ -111,7 +111,7 @@ export class TracciaAgentsTracingProcessor {
         promptTokens: inputTokens,
         completionTokens: outputTokens,
         duration: (Date.now() - entry.startTime) / 1000,
-        error: !span.error,
+        error: Boolean(span.error),
         agentId: (attrs['agent.id'] ?? attrs['agent_id']) as string | undefined,
         agentName: attrs['agent.name'] as string | undefined,
         environment: (attrs['environment'] ?? attrs['env']) as string | undefined,

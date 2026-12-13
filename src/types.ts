@@ -151,6 +151,8 @@ export interface SDKConfig {
   metricsSampleRate?: number;
   metricExporter?: unknown;
   metricReader?: unknown;
+  /** Opt in to registering Traccia's MeterProvider as the process-wide global OTel MeterProvider (default: false). */
+  registerGlobalMeterProvider?: boolean;
   serviceRole?: 'agent' | 'orchestrator';
   /** Advanced: override agent status check URL ({agent_id} placeholder). */
   statusCheckEndpoint?: string;

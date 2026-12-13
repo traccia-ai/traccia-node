@@ -128,7 +128,7 @@ function initializeMetrics(
   loadedConfig: ReturnType<typeof loadConfig>,
   endpoint: string,
   apiKey: string,
-  resourceAttributes: Record<string, unknown>,
+  metricsResourceAttributes: Record<string, unknown>,
 ): void {
   try {
     const enableMetrics = config.enableMetrics ?? loadedConfig.metrics?.enable_metrics ?? true;
@@ -171,11 +171,13 @@ function initializeMetrics(
     }
 
     const meterProvider = new MeterProvider({
-      resource: resourceFromAttributes(resourceAttributes as Parameters<typeof resourceFromAttributes>[0]),
+      resource: resourceFromAttributes(metricsResourceAttributes as Parameters<typeof resourceFromAttributes>[0]),
       readers: [metricReader],
     });
 
-    const registered = otelMetrics.setGlobalMeterProvider(meterProvider);
+    const registered = config.registerGlobalMeterProvider
+      ? otelMetrics.setGlobalMeterProvider(meterProvider)
+      : false;
     runtimeState().meterProvider = meterProvider;
     runtimeState().ownsGlobalMeterProvider = registered;
 
@@ -308,11 +310,28 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
     }
   }
 
+  const metricsResourceAttributes: Record<string, unknown> = {
+    'service.name': resolvedServiceName,
+  };
+  if (getAgentId()) {
+    metricsResourceAttributes['agent.id'] = getAgentId();
+  }
+  if (getAgentName()) {
+    metricsResourceAttributes['agent.name'] = getAgentName();
+  }
+  if (getRuntimeEnv()) {
+    metricsResourceAttributes['environment'] = getRuntimeEnv();
+    metricsResourceAttributes['env'] = getRuntimeEnv();
+  }
+  if (config.serviceRole) {
+    metricsResourceAttributes['traccia.service_role'] = config.serviceRole;
+  }
+
   // Parent-based head sampling at span creation: unsampled traces get
   // traceFlags 0 and every export processor drops them.
   // A non-numeric env value parses to NaN, which OTel treats as 0 (drop
   // everything); fall back to the default instead, like the Python SDK.
-  initializeMetrics(config, loadedConfig, endpoint, apiKey, resourceAttributes);
+  initializeMetrics(config, loadedConfig, endpoint, apiKey, metricsResourceAttributes);
 
   const safeSampleRate = Number.isFinite(sampleRate) ? sampleRate : 1.0;
   const sampler = new Sampler(Math.min(1, Math.max(0, safeSampleRate)));

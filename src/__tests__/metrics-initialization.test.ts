@@ -8,6 +8,7 @@ import { wrapOpenAICreate } from '../instrumentation/openai';
 import { wrapAnthropicCreate } from '../instrumentation/anthropic';
 import { wrapGeminiInteractionsCreate } from '../instrumentation/gemini';
 import { TracciaCallbackHandler } from '../integrations/langchain-callback';
+import { TracciaAgentsTracingProcessor } from '../integrations/openai-agents/processor';
 import { runIdentity } from '../config/runtime-config';
 import { getResolver } from '../processor/cost-resolver';
 
@@ -532,6 +533,158 @@ describe('Metrics initialization and provider wiring (TRC-305)', () => {
     const costDataPoint = costMetric!.dataPoints[0] as any;
     // Provider rate: 1000*0.001/1000 + 500*0.002/1000 = 0.002
     expect(costDataPoint.value.sum).toBeCloseTo(0.002, 5);
+  });
+
+  it('OpenAI Agents generation records zero exceptions on success and one on failure', async () => {
+    const exporter = new InMemoryMetricExporter(0);
+
+    await init({
+      apiKey: 'test-key',
+      endpoint: 'https://api.traccia.ai/v2/traces',
+      metricExporter: exporter,
+      loadEnv: false,
+    });
+
+    const processor = new TracciaAgentsTracingProcessor();
+
+    // 1. Successful generation -> zero exceptions
+    const successSpan: any = {
+      spanId: 'agents-gen-success',
+      spanData: {
+        type: 'generation',
+        model: 'gpt-4o-mini',
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    };
+    processor.onSpanStart(successSpan);
+    processor.onSpanEnd(successSpan);
+    await forceFlush();
+
+    let exported = exporter.getMetrics();
+    let allMetricNames = exported.flatMap((batch) =>
+      batch.scopeMetrics.flatMap((sm) => sm.metrics.map((m) => m.descriptor.name))
+    );
+    expect(allMetricNames).toContain('gen_ai.client.token.usage');
+    expect(allMetricNames).not.toContain('gen_ai.client.completions.exceptions');
+
+    // 2. Failed generation -> one exception
+    const failedSpan: any = {
+      spanId: 'agents-gen-failure',
+      spanData: {
+        type: 'generation',
+        model: 'gpt-4o-mini',
+      },
+      error: { message: 'Rate limited' },
+    };
+    processor.onSpanStart(failedSpan);
+    processor.onSpanEnd(failedSpan);
+    await forceFlush();
+
+    exported = exporter.getMetrics();
+    const excPoints = exported
+      .flatMap((batch) => batch.scopeMetrics)
+      .flatMap((sm) => sm.metrics)
+      .filter((m) => m.descriptor.name === 'gen_ai.client.completions.exceptions')
+      .flatMap((m) => m.dataPoints as Array<{ value: unknown }>);
+    const totalExceptions = excPoints.reduce((sum, dp) => sum + Number(dp.value), 0);
+    expect(totalExceptions).toBe(1);
+  });
+
+  it('keeps MeterProvider private by default and registers globally only when registerGlobalMeterProvider is true', async () => {
+    const exporter = new InMemoryMetricExporter(0);
+
+    // Default: private MeterProvider — unrelated app meters do not route to Traccia
+    await init({
+      apiKey: 'test-key',
+      endpoint: 'https://api.traccia.ai/v2/traces',
+      metricExporter: exporter,
+      loadEnv: false,
+    });
+
+    const unrelatedCounter = otelMetrics.getMeter('unrelated-app-lib').createCounter('unrelated.app.metric');
+    unrelatedCounter.add(5);
+    recordCounter('traccia.private.metric', 2);
+
+    await forceFlush();
+
+    let exported = exporter.getMetrics();
+    let metricNames = exported.flatMap((batch) =>
+      batch.scopeMetrics.flatMap((sm) => sm.metrics.map((m) => m.descriptor.name))
+    );
+    expect(metricNames).toContain('traccia.private.metric');
+    expect(metricNames).not.toContain('unrelated.app.metric');
+
+    await stopTracing();
+
+    // Opt-in: registerGlobalMeterProvider: true sets the process-wide global MeterProvider
+    const optInExporter = new InMemoryMetricExporter(0);
+    try {
+      await init({
+        apiKey: 'test-key',
+        endpoint: 'https://api.traccia.ai/v2/traces',
+        metricExporter: optInExporter,
+        registerGlobalMeterProvider: true,
+        loadEnv: false,
+      });
+
+      const appCounter = otelMetrics.getMeter('opted-in-app-lib').createCounter('opted_in.app.metric');
+      appCounter.add(1);
+      await forceFlush();
+
+      exported = optInExporter.getMetrics();
+      metricNames = exported.flatMap((batch) =>
+        batch.scopeMetrics.flatMap((sm) => sm.metrics.map((m) => m.descriptor.name))
+      );
+      expect(metricNames).toContain('opted_in.app.metric');
+    } finally {
+      await stopTracing();
+      otelMetrics.disable();
+    }
+  });
+
+  it('builds a separate metrics resource without user ID, session ID, or custom trace attributes', async () => {
+    const exporter = new InMemoryMetricExporter(0);
+
+    await init({
+      apiKey: 'test-key',
+      endpoint: 'https://api.traccia.ai/v2/traces',
+      metricExporter: exporter,
+      userId: 'user-secret-123',
+      sessionId: 'session-secret-456',
+      tenantId: 'tenant-789',
+      projectId: 'proj-012',
+      agentId: 'agent-1',
+      agentName: 'SupportAgent',
+      env: 'production',
+      serviceRole: 'orchestrator',
+      resource: {
+        'service.name': 'billing-service',
+        'custom.trace.only': 'should-not-appear-in-metrics',
+      },
+      debug: true,
+      loadEnv: false,
+    });
+
+    recordCounter('custom.resource.check', 1);
+    await forceFlush();
+
+    const exported = exporter.getMetrics();
+    expect(exported.length).toBeGreaterThan(0);
+
+    const resAttrs = exported[0].resource.attributes;
+    expect(resAttrs['service.name']).toBe('billing-service');
+    expect(resAttrs['agent.id']).toBe('agent-1');
+    expect(resAttrs['agent.name']).toBe('SupportAgent');
+    expect(resAttrs['environment']).toBe('production');
+    expect(resAttrs['env']).toBe('production');
+    expect(resAttrs['traccia.service_role']).toBe('orchestrator');
+
+    expect(resAttrs['user.id']).toBeUndefined();
+    expect(resAttrs['session.id']).toBeUndefined();
+    expect(resAttrs['tenant.id']).toBeUndefined();
+    expect(resAttrs['project.id']).toBeUndefined();
+    expect(resAttrs['trace.debug']).toBeUndefined();
+    expect(resAttrs['custom.trace.only']).toBeUndefined();
   });
 });
 
