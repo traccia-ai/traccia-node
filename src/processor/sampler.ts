@@ -2,7 +2,7 @@
  * Sampler for making sampling decisions.
  */
 
-import { Context, Link, SpanKind, Attributes } from '@opentelemetry/api';
+import { Context, Link, SpanKind, Attributes, createContextKey, trace } from '@opentelemetry/api';
 import {
   AlwaysOnSampler,
   ParentBasedSampler,
@@ -12,6 +12,8 @@ import {
 } from '@opentelemetry/sdk-trace-base';
 import { ISampler, SamplingResult } from '../types';
 import { ConfigError } from '../errors';
+
+export const IGNORE_REMOTE_SAMPLING_KEY = createContextKey('traccia.ignoreRemoteSampling');
 
 /**
  * Probability-based sampler.
@@ -80,6 +82,19 @@ export class SwitchableSampler implements OTelSampler {
     attributes: Attributes,
     links: Link[]
   ): OTelSamplingResult {
+    if (context.getValue(IGNORE_REMOTE_SAMPLING_KEY) === true) {
+      const parentSpanCtx = trace.getSpanContext(context);
+      if (parentSpanCtx?.isRemote) {
+        return this.delegate.shouldSample(
+          trace.deleteSpan(context),
+          traceId,
+          spanName,
+          spanKind,
+          attributes,
+          links
+        );
+      }
+    }
     return this.delegate.shouldSample(context, traceId, spanName, spanKind, attributes, links);
   }
 
