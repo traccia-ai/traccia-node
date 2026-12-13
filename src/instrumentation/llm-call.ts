@@ -263,9 +263,9 @@ function recordSpanMetrics(span: ISpan, durationSeconds: number): void {
                 model,
                 promptTokens || 0,
                 completionTokens || 0,
+                vendor,
                 cacheReadTokens || 0,
                 cacheWriteTokens || 0,
-                vendor,
             );
             if (cost !== undefined) {
                 span.setAttribute('llm.cost.usd', cost);

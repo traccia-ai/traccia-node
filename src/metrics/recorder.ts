@@ -210,9 +210,9 @@ export function recordLlmMetrics(options: RecordLlmMetricsOptions): void {
             options.model,
             options.promptTokens || 0,
             options.completionTokens || 0,
+            options.vendor,
             options.cacheReadTokens || 0,
             options.cacheWriteTokens || 0,
-            options.vendor,
           )
         : undefined);
     if (cost !== undefined && cost > 0) {
