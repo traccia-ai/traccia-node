@@ -12,7 +12,14 @@ import {
 } from '@opentelemetry/api';
 import { ITracer, ISpan, ISpanContext } from '../types';
 import { Span } from './span';
-import { runWithSpanAsync, getCurrentSpan, getOtelContextForSpan, hasActiveContext } from '../context/context';
+import {
+  runWithSpanAsync,
+  getCurrentSpan,
+  getLocalRequestState,
+  getOtelContextForSpan,
+  hasActiveContext,
+} from '../context/context';
+import { IGNORE_REMOTE_SAMPLING_KEY } from '../processor/sampler';
 import { TracerProvider } from './provider';
 
 /**
@@ -38,6 +45,7 @@ export class Tracer implements ITracer {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): ISpan {
     let activeContext = otelContext.active();
@@ -71,14 +79,37 @@ export class Tracer implements ITracer {
       isLocalRoot = true;
     } else {
       const currentSpan = getCurrentSpan();
+      const activeSpanContext = trace.getSpanContext(activeContext);
+      const reqState = getLocalRequestState();
+
       if (currentSpan) {
-        activeContext = getOtelContextForSpan(currentSpan);
-        localRootSpanId = currentSpan.localRootSpanId || (currentSpan.isLocalRoot ? currentSpan.context.spanId : undefined);
+        const otelDivergedFromTraccia = Boolean(
+          activeSpanContext &&
+          reqState?.expectedOtelSpanId &&
+          activeSpanContext.spanId !== reqState.expectedOtelSpanId
+        );
+
+        if (otelDivergedFromTraccia) {
+          // A native OTel span became active inside a Traccia span: use it as the implicit parent
+          // while preserving Traccia's local request root ID.
+          localRootSpanId = reqState?.localRootSpanId;
+          if (activeSpanContext?.isRemote && !localRootSpanId) {
+            isRemoteParent = true;
+          }
+          if (!localRootSpanId) {
+            isLocalRoot = true;
+          }
+        } else {
+          activeContext = getOtelContextForSpan(currentSpan);
+          localRootSpanId =
+            currentSpan.localRootSpanId ||
+            (currentSpan.isLocalRoot ? currentSpan.context.spanId : undefined) ||
+            reqState?.localRootSpanId;
+        }
       } else if (hasActiveContext()) {
         activeContext = ROOT_CONTEXT;
         isLocalRoot = true;
       } else {
-        const activeSpanContext = trace.getSpanContext(activeContext);
         if (activeSpanContext?.isRemote) {
           isRemoteParent = true;
         }
@@ -90,7 +121,12 @@ export class Tracer implements ITracer {
       attributes: options?.attributes as OTelSpanOptions['attributes'],
     };
 
-    const otelSpan = this.otelTracer.startSpan(name, otelOptions, activeContext);
+    const samplerContext =
+      options?.trustRemoteSampling === false
+        ? activeContext.setValue(IGNORE_REMOTE_SAMPLING_KEY, true)
+        : activeContext;
+
+    const otelSpan = this.otelTracer.startSpan(name, otelOptions, samplerContext);
     const parentSpanId = trace.getSpanContext(activeContext)?.spanId;
     if (parentSpanId === undefined) {
       isLocalRoot = true;
@@ -118,6 +154,7 @@ export class Tracer implements ITracer {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): Promise<T> {
     const span = this.startSpan(name, options);

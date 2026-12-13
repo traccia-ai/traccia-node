@@ -3,8 +3,8 @@
  */
 
 import { TracerProvider } from './tracer/provider';
-import { trace, context as otelContext } from '@opentelemetry/api';
-import { AsyncLocalStorageContextManager } from './context/context';
+import { trace } from '@opentelemetry/api';
+import { ensureOtelContextManager } from './context/context';
 import { BatchSpanProcessor } from './processor/batch-processor';
 import { Sampler } from './processor/sampler';
 import { TokenCountingProcessor } from './processor/token-counter';
@@ -121,9 +121,7 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
   const provider = getTracerProvider();
   const basicProvider = provider.getOtelTracerProvider();
   trace.setGlobalTracerProvider(basicProvider);
-  const contextManager = new AsyncLocalStorageContextManager();
-  contextManager.enable();
-  otelContext.setGlobalContextManager(contextManager);
+  ensureOtelContextManager();
 
   // Load environment
   if (config.loadEnv !== false) {

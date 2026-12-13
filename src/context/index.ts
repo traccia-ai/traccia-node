@@ -16,7 +16,9 @@ export {
   runWithSpanAsync,
   getContext,
   hasActiveContext,
+  getLocalRequestState,
   getOtelContextForSpan,
+  ensureOtelContextManager,
   AsyncLocalStorageContextManager,
 } from './context';
 export { spanScope } from './span-scope';

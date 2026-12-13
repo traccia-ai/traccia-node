@@ -68,6 +68,7 @@ export interface ITracer {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): ISpan;
 
@@ -78,6 +79,7 @@ export interface ITracer {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): Promise<T> | T;
 }

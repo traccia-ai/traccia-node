@@ -51,6 +51,14 @@ export interface TracingMiddlewareOptions {
     includeQuery?: boolean;
     /** Custom span name function */
     spanName?: (req: ExpressRequest) => string;
+    /**
+     * Honor the incoming W3C `traceparent` sampling flag (`traceFlags`).
+     *
+     * Defaults to `true`, which is appropriate between trusted internal services.
+     * Set to `false` on public-facing endpoints so external callers cannot force
+     * or suppress recording, keeping sampling under local sampler control.
+     */
+    trustRemoteSampling?: boolean;
 }
 
 /**
@@ -79,19 +87,30 @@ function shouldIgnore(path: string, ignorePaths?: (string | RegExp)[]): boolean 
 /**
  * Create Express tracing middleware.
  *
+ * Extracts W3C `traceparent` / `tracestate` headers when present and honors
+ * the caller's sampling flag by default (`trustRemoteSampling: true`). For
+ * public-facing endpoints, pass `{ trustRemoteSampling: false }` to keep
+ * sampling decisions under local `sampleRate` / `Sampler` control.
+ *
  * @example
  * ```typescript
  * import express from 'express';
  * import { expressMiddleware } from '@traccia/sdk';
  *
  * const app = express();
- * app.use(expressMiddleware());
+ * app.use(expressMiddleware({ trustRemoteSampling: false }));
  * ```
  */
 export function expressMiddleware(
     options: TracingMiddlewareOptions = {}
 ): (req: ExpressRequest, res: ExpressResponse, next: ExpressNext) => void {
-    const { ignorePaths, includeHeaders, includeQuery, spanName } = options;
+    const {
+        ignorePaths,
+        includeHeaders,
+        includeQuery,
+        spanName,
+        trustRemoteSampling = true,
+    } = options;
 
     return function tracciaMiddleware(
         req: ExpressRequest,
@@ -119,7 +138,12 @@ export function expressMiddleware(
         }
 
         const span = parentContext
-            ? tracer.startSpan(name, { parentContext })
+            ? tracer.startSpan(
+                  name,
+                  trustRemoteSampling
+                      ? { parentContext }
+                      : { parentContext, trustRemoteSampling: false }
+              )
             : tracer.startSpan(name);
 
         span.isLocalRoot = true;

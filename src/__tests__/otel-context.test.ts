@@ -3,13 +3,20 @@
  */
 
 import { EventEmitter } from 'events';
-import { trace, context as otelContext } from '@opentelemetry/api';
+import { trace, context as otelContext, createContextKey } from '@opentelemetry/api';
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import { TracerProvider } from '../tracer/provider';
-import { getCurrentSpan, runWithSpan, spanScope } from '../context';
+import {
+  AsyncLocalStorageContextManager,
+  ensureOtelContextManager,
+  getCurrentSpan,
+  runWithSpan,
+  spanScope,
+} from '../context';
 import { expressMiddleware } from '../instrumentation/express';
 import { fastifyPlugin } from '../instrumentation/fastify';
 import { GuardrailDetectorProcessor } from '../processor/guardrail-detector';
+import { Sampler } from '../processor/sampler';
 import { ISpan } from '../types';
 
 describe('OpenTelemetry Context Bridging and Propagation', () => {
@@ -17,6 +24,7 @@ describe('OpenTelemetry Context Bridging and Propagation', () => {
   let tracciaProvider: TracerProvider;
 
   beforeAll(() => {
+    ensureOtelContextManager();
     basicProvider = new BasicTracerProvider();
     trace.setGlobalTracerProvider(basicProvider);
   });
@@ -644,6 +652,219 @@ describe('OpenTelemetry Context Bridging and Propagation', () => {
 
       // Memory must be completely finalized
       expect(guardrailProcessor.getTraceCount()).toBe(0);
+    });
+  });
+
+  describe('OTel context manager registration lifecycle', () => {
+    it('does not register a global OTel context manager on module import and preserves existing manager in init()', async () => {
+      const probeKey = createContextKey('test.contextManagerProbe');
+      otelContext.disable();
+
+      try {
+        // Re-importing Traccia modules must not install a global context manager
+        jest.isolateModules(() => {
+          require('../context');
+          require('../index');
+        });
+
+        const probedBeforeApp = otelContext.active().setValue(probeKey, 'yes');
+        expect(
+          otelContext.with(probedBeforeApp, () => otelContext.active().getValue(probeKey))
+        ).toBeUndefined();
+
+        // Application installs its own context manager after importing Traccia
+        const appManager = new AsyncLocalStorageContextManager();
+        appManager.enable();
+        const spyWith = jest.spyOn(appManager, 'with');
+        const spySetGlobal = jest.spyOn(otelContext, 'setGlobalContextManager');
+
+        expect(otelContext.setGlobalContextManager(appManager)).toBe(true);
+        spySetGlobal.mockClear();
+
+        const auto = require('../auto');
+        await auto.init({
+          loadEnv: false,
+          useOtlp: false,
+          enableCostTracking: false,
+          enableTokenCounting: false,
+          exporter: { export: async () => true, shutdown: async () => {} },
+        });
+
+        try {
+          // init() must preserve the application's context manager and not register a second one
+          expect(spySetGlobal).not.toHaveBeenCalled();
+
+          const ctx = otelContext.active().setValue(probeKey, 'app-preserved');
+          const observed = otelContext.with(ctx, () => otelContext.active().getValue(probeKey));
+          expect(observed).toBe('app-preserved');
+          expect(spyWith).toHaveBeenCalled();
+        } finally {
+          await auto.stopTracing();
+          spySetGlobal.mockRestore();
+          spyWith.mockRestore();
+        }
+      } finally {
+        otelContext.disable();
+        ensureOtelContextManager();
+      }
+    });
+  });
+
+  describe('Nested Traccia -> native OTel -> Traccia span hierarchy', () => {
+    it('uses the active native OTel span as parent while keeping Traccia local request ID separate', async () => {
+      const guardrailProcessor = new GuardrailDetectorProcessor();
+      tracciaProvider.addSpanProcessor(guardrailProcessor);
+
+      const tracciaTracer = tracciaProvider.getTracer('outer-inner-test');
+      const nativeTracer = trace.getTracer('native-middle-lib');
+
+      let outerSpanRef: ISpan | undefined;
+      let innerSpanRef: ISpan | undefined;
+      let nativeMidSpanId: string | undefined;
+
+      await tracciaTracer.startActiveSpan('outer-traccia', async (outerSpan) => {
+        outerSpanRef = outerSpan;
+        expect(outerSpan.isLocalRoot).toBe(true);
+        expect(outerSpan.localRootSpanId).toBe(outerSpan.context.spanId);
+
+        const nativeMid = nativeTracer.startSpan('native-middle');
+        nativeMidSpanId = nativeMid.spanContext().spanId;
+        expect((nativeMid as any).parentSpanContext?.spanId).toBe(outerSpan.context.spanId);
+        expect(nativeMid.spanContext().traceId).toBe(outerSpan.context.traceId);
+
+        try {
+          await otelContext.with(trace.setSpan(otelContext.active(), nativeMid), async () => {
+            await tracciaTracer.startActiveSpan(
+              'inner-traccia',
+              async (innerSpan) => {
+                innerSpanRef = innerSpan;
+                expect(innerSpan.context.traceId).toBe(outerSpan.context.traceId);
+                expect(innerSpan.parentSpanId).toBe(nativeMidSpanId);
+                expect(innerSpan.parentSpanId).not.toBe(outerSpan.context.spanId);
+                expect(innerSpan.isLocalRoot).toBe(false);
+                expect(innerSpan.localRootSpanId).toBe(outerSpan.context.spanId);
+              },
+              { attributes: { prompt: 'nested prompt under native span' } }
+            );
+
+            // Inner span ended under outer's local request boundary, so state is not finalized yet
+            expect(guardrailProcessor.getTraceCount()).toBe(1);
+          });
+        } finally {
+          nativeMid.end();
+        }
+      });
+
+      expect(outerSpanRef).toBeDefined();
+      expect(innerSpanRef).toBeDefined();
+      expect(outerSpanRef!.attributes['guardrail.summary']).toBeDefined();
+      expect(guardrailProcessor.getTraceCount()).toBe(0);
+    });
+  });
+
+  describe('HTTP middleware remote sampling control', () => {
+    it('Express middleware keeps sampling under local control when trustRemoteSampling is false', (done) => {
+      const incomingTraceId = '8bf92f3577b34da6a3ce929d0e0e4736';
+      const incomingSpanId = '11f067aa0ba902b7';
+      const autoModule = require('../auto');
+      const originalGetTracer = autoModule.getTracer;
+      autoModule.getTracer = (name: string) => tracciaProvider.getTracer(name);
+
+      try {
+        // 1) Caller sends sampled=1, local sampleRate=0 -> local sampler drops span (traceFlags=0)
+        tracciaProvider.setSampler(new Sampler(0));
+        const reqSampledCaller: any = {
+          method: 'GET',
+          url: '/public-drop',
+          path: '/public-drop',
+          headers: { traceparent: `00-${incomingTraceId}-${incomingSpanId}-01` },
+        };
+        const resDrop: any = { statusCode: 200, on: jest.fn() };
+
+        expressMiddleware({ trustRemoteSampling: false })(reqSampledCaller, resDrop, () => {
+          const span = reqSampledCaller._tracciaSpan;
+          expect(span.context.traceId).toBe(incomingTraceId);
+          expect(span.parentSpanId).toBe(incomingSpanId);
+          expect(span.context.traceFlags).toBe(0);
+
+          const child = tracciaProvider.getTracer('child').startSpan('child-drop');
+          expect(child.context.traceFlags).toBe(0);
+          child.end();
+
+          // 2) Caller sends sampled=0, local sampleRate=1 -> local sampler records span (traceFlags=1)
+          tracciaProvider.setSampler(new Sampler(1));
+          const reqUnsampledCaller: any = {
+            method: 'GET',
+            url: '/public-keep',
+            path: '/public-keep',
+            headers: { traceparent: `00-${incomingTraceId}-${incomingSpanId}-00` },
+          };
+          const resKeep: any = { statusCode: 200, on: jest.fn() };
+
+          expressMiddleware({ trustRemoteSampling: false })(reqUnsampledCaller, resKeep, () => {
+            try {
+              const keepSpan = reqUnsampledCaller._tracciaSpan;
+              expect(keepSpan.context.traceId).toBe(incomingTraceId);
+              expect(keepSpan.parentSpanId).toBe(incomingSpanId);
+              expect(keepSpan.context.traceFlags).toBe(1);
+
+              const childKeep = tracciaProvider.getTracer('child').startSpan('child-keep');
+              expect(childKeep.context.traceFlags).toBe(1);
+              childKeep.end();
+              done();
+            } catch (err) {
+              done(err);
+            }
+          });
+        });
+      } finally {
+        autoModule.getTracer = originalGetTracer;
+      }
+    });
+
+    it('Fastify plugin keeps sampling under local control when trustRemoteSampling is false', () => {
+      const incomingTraceId = '9bf92f3577b34da6a3ce929d0e0e4736';
+      const incomingSpanId = '22f067aa0ba902b7';
+      const autoModule = require('../auto');
+      const originalGetTracer = autoModule.getTracer;
+      autoModule.getTracer = (name: string) => tracciaProvider.getTracer(name);
+
+      try {
+        const hooks: Record<string, Function> = {};
+        const mockFastify: any = {
+          addHook: jest.fn((name, handler) => {
+            hooks[name] = handler;
+          }),
+        };
+
+        fastifyPlugin({ trustRemoteSampling: false })(mockFastify, {}, () => {});
+
+        // Caller sends sampled=1, local sampleRate=0 -> traceFlags=0
+        tracciaProvider.setSampler(new Sampler(0));
+        const reqDrop: any = {
+          method: 'POST',
+          url: '/public-fastify',
+          routerPath: '/public-fastify',
+          headers: { traceparent: `00-${incomingTraceId}-${incomingSpanId}-01` },
+        };
+        hooks['onRequest'](reqDrop, {}, () => {});
+        expect(reqDrop._tracciaSpan.context.traceId).toBe(incomingTraceId);
+        expect(reqDrop._tracciaSpan.parentSpanId).toBe(incomingSpanId);
+        expect(reqDrop._tracciaSpan.context.traceFlags).toBe(0);
+
+        // Caller sends sampled=0, local sampleRate=1 -> traceFlags=1
+        tracciaProvider.setSampler(new Sampler(1));
+        const reqKeep: any = {
+          method: 'POST',
+          url: '/public-fastify',
+          routerPath: '/public-fastify',
+          headers: { traceparent: `00-${incomingTraceId}-${incomingSpanId}-00` },
+        };
+        hooks['onRequest'](reqKeep, {}, () => {});
+        expect(reqKeep._tracciaSpan.context.traceFlags).toBe(1);
+      } finally {
+        autoModule.getTracer = originalGetTracer;
+      }
     });
   });
 });

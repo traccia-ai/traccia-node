@@ -187,6 +187,28 @@ Captures `llm.model`, `llm.prompt`, `llm.completion`, `llm.previous_interaction_
 
 **Streaming (`stream: true`)**: the span is still created and ends with request attributes (`llm.streaming: true`), but usage/completion population is intentionally skipped — `create()` resolves with a `Stream` object almost immediately, before the model has produced output, so populating from it would record a near-zero duration and no usage data.
 
+### HTTP Middleware (Express & Fastify)
+
+`expressMiddleware()` and `fastifyPlugin()` extract incoming W3C `traceparent` / `tracestate` headers and, by default, honor the caller's sampling flag (`traceFlags`). This lets upstream trusted services propagate their sampling decision across service boundaries.
+
+For **public-facing endpoints**, leaving `trustRemoteSampling` at `true` allows external callers to influence whether a request is recorded by sending `traceparent` flags (`01` or `00`). Pass `trustRemoteSampling: false` to keep sampling decisions under your local `sampleRate` / `Sampler` control while preserving trace correlation:
+
+```typescript
+import express from 'express';
+import { expressMiddleware } from '@traccia/sdk';
+
+const app = express();
+app.use(expressMiddleware({ trustRemoteSampling: false }));
+```
+
+```typescript
+import fastify from 'fastify';
+import { fastifyPlugin } from '@traccia/sdk';
+
+const app = fastify();
+app.register(fastifyPlugin({ trustRemoteSampling: false }));
+```
+
 ---
 
 ## Configuration
