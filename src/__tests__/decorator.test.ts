@@ -642,20 +642,179 @@ describe('@observe Decorator', () => {
             expect(argsCall[1]).not.toContain('bound_nested_secret');
         });
 
-        it('fails closed when toJSON() is on a frozen object with sensitive fields', async () => {
+        it('redacts frozen objects with custom toJSON() on a separate copy without leaking or mutating', async () => {
             const frozenSecret: any = Object.freeze({
                 password: 'frozen_arrow_secret',
                 toJSON: () => ({ leaked: 'frozen_arrow_secret' }),
             });
 
-            const wrapped = observe({ skipArgs: ['password'] })(async (x: any) => 'ok');
+            let receivedArg: any = null;
+            const wrapped = observe({ skipArgs: ['password'] })(async (x: any) => {
+                receivedArg = x;
+                return 'ok';
+            });
             await wrapped(frozenSecret);
+
+            expect(receivedArg).toBe(frozenSecret);
+            expect(receivedArg.password).toBe('frozen_arrow_secret');
 
             const calls = mockSpan.setAttribute.mock.calls;
             const argsCall = calls.find((call: any[]) => call[0] === 'function.args');
             expect(argsCall).toBeDefined();
-            expect(argsCall[1]).toBe('[REDACTED]');
+            expect(argsCall[1]).toBe('[{"leaked":"[REDACTED]"}]');
             expect(argsCall[1]).not.toContain('frozen_arrow_secret');
+        });
+
+        it('does not mutate original arguments even if redaction throws partway through', async () => {
+            const inner = { password: 'original-inner-password', token: 'keep-token' };
+            const throwingProxy = new Proxy(
+                { password: 'proxy-password' },
+                {
+                    ownKeys() {
+                        throw new Error('Trap failure partway through');
+                    },
+                }
+            );
+            const payload: any = {
+                username: 'alice',
+                password: 'original-top-password',
+                nested: inner,
+                bomb: throwingProxy,
+                toJSON() {
+                    return {
+                        username: this.username,
+                        nested: this.nested,
+                        bomb: this.bomb,
+                    };
+                },
+            };
+
+            let receivedPayload: any = null;
+            const wrapped = observe({ skipArgs: ['password'] })(async (arg: any) => {
+                receivedPayload = arg;
+                return arg.password;
+            });
+
+            const result = await wrapped(payload);
+
+            expect(result).toBe('original-top-password');
+            expect(receivedPayload).toBe(payload);
+            expect(receivedPayload.password).toBe('original-top-password');
+            expect(receivedPayload.nested.password).toBe('original-inner-password');
+
+            const argsCall = mockSpan.setAttribute.mock.calls.find((call: any[]) => call[0] === 'function.args');
+            expect(argsCall).toBeDefined();
+            expect(argsCall[1]).toBe('[REDACTED]');
+        });
+
+        it('redacts standalone named function parameters matching skipArgs', async () => {
+            let capturedPassword = '';
+            const login = async (username: string, password: string) => {
+                capturedPassword = password;
+                return `user-${username}`;
+            };
+            const wrapped = observe({ skipArgs: ['password'] })(login);
+
+            const result = await wrapped('alice', 'standalone-secret-password');
+
+            expect(result).toBe('user-alice');
+            expect(capturedPassword).toBe('standalone-secret-password');
+            const argsCall = mockSpan.setAttribute.mock.calls.find((call: any[]) => call[0] === 'function.args');
+            expect(argsCall).toBeDefined();
+            expect(JSON.parse(argsCall[1])).toEqual(['alice', '[REDACTED]']);
+            expect(argsCall[1]).not.toContain('standalone-secret-password');
+        });
+
+        it('redacts named parameters on @observe decorated class methods', async () => {
+            class AuthService {
+                @observe({ skipArgs: ['password', 'apiKey'] })
+                async authenticate(
+                    username: string,
+                    password: string,
+                    apiKey = 'default-key',
+                ) {
+                    return `${username}:${password.length}:${apiKey.length}`;
+                }
+            }
+
+            const service = new AuthService();
+            const result = await service.authenticate('bob', 'method-secret-pw', 'sk-live-secret');
+
+            expect(result).toBe('bob:16:14');
+            const argsCall = mockSpan.setAttribute.mock.calls.find((call: any[]) => call[0] === 'function.args');
+            expect(argsCall).toBeDefined();
+            expect(JSON.parse(argsCall[1])).toEqual(['bob', '[REDACTED]', '[REDACTED]']);
+            expect(argsCall[1]).not.toContain('method-secret-pw');
+            expect(argsCall[1]).not.toContain('sk-live-secret');
+        });
+
+        it('redacts named parameters with complex defaults, comments, rest params, and single-arg arrows', async () => {
+            const singleArrow = observe({ skipArgs: ['password'] })(
+                // eslint-disable-next-line arrow-parens
+                async password => `len:${password.length}`
+            );
+            await singleArrow('single-arrow-secret');
+            let argsCall = mockSpan.setAttribute.mock.calls.find((call: any[]) => call[0] === 'function.args');
+            expect(argsCall).toBeDefined();
+            expect(JSON.parse(argsCall[1])).toEqual(['[REDACTED]']);
+
+            jest.clearAllMocks();
+            const helper = (x: number, y: number) => x + y;
+            const complexFn = async (
+                /* leading */ label = `sum:${helper(1, 2)}`,
+                password = 'a,b(c)', // trailing
+                ...secrets: string[]
+            ) => `${label}:${secrets.length}`;
+            const wrappedComplex = observe({ skipArgs: ['password', 'secrets'] })(complexFn);
+
+            const res = await wrappedComplex('run-1', 'pw-val', 's1', 's2');
+            expect(res).toBe('run-1:2');
+            argsCall = mockSpan.setAttribute.mock.calls.find((call: any[]) => call[0] === 'function.args');
+            expect(argsCall).toBeDefined();
+            expect(JSON.parse(argsCall[1])).toEqual(['run-1', '[REDACTED]', '[REDACTED]', '[REDACTED]']);
+            expect(argsCall[1]).not.toContain('pw-val');
+            expect(argsCall[1]).not.toContain('s1');
+            expect(argsCall[1]).not.toContain('s2');
+        });
+
+        it('omits argument capture when named skipArgs parameters cannot be reliably resolved', async () => {
+            const rawLogin = async (username: string, password: string) => {
+                return `${username}:${password.length}`;
+            };
+            const boundLogin = rawLogin.bind(null);
+            const wrappedBound = observe({ skipArgs: ['password'] })(boundLogin);
+
+            const boundResult = await wrappedBound('alice', 'bound-secret-password');
+            expect(boundResult).toBe('alice:21');
+            expect(mockSpan.setAttribute).not.toHaveBeenCalledWith('function.args', expect.anything());
+
+            jest.clearAllMocks();
+            const proxiedLogin = new Proxy(rawLogin, {});
+            const wrappedProxy = observe({ skipArgs: ['password'] })(proxiedLogin);
+
+            const proxyResult = await wrappedProxy('bob', 'proxy-secret-password');
+            expect(proxyResult).toBe('bob:21');
+            expect(mockSpan.setAttribute).not.toHaveBeenCalledWith('function.args', expect.anything());
+
+            jest.clearAllMocks();
+            const arrayDestructured = async ([user, password]: [string, string]) => `${user}:${password.length}`;
+            const wrappedDestructured = observe({ skipArgs: ['password'] })(arrayDestructured);
+
+            const destructuredResult = await wrappedDestructured(['carol', 'destructured-secret']);
+            expect(destructuredResult).toBe('carol:19');
+            expect(mockSpan.setAttribute).not.toHaveBeenCalledWith('function.args', expect.anything());
+        });
+
+        it('still captures and redacts positional skipArgs on bound functions', async () => {
+            const rawLogin = async (username: string, password: string) => `${username}-ok`;
+            const wrappedBound = observe({ skipArgs: ['1'] })(rawLogin.bind(null));
+
+            const result = await wrappedBound('alice', 'bound-positional-secret');
+            expect(result).toBe('alice-ok');
+            const argsCall = mockSpan.setAttribute.mock.calls.find((call: any[]) => call[0] === 'function.args');
+            expect(argsCall).toBeDefined();
+            expect(JSON.parse(argsCall[1])).toEqual(['alice', '[REDACTED]']);
+            expect(argsCall[1]).not.toContain('bound-positional-secret');
         });
     });
 });

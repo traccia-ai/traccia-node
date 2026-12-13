@@ -87,6 +87,7 @@ Each LLM span records the model, tokens, cost, prompt, completion and latency. I
 ### Redact sensitive arguments with `skipArgs`
 
 Pass `skipArgs` to `@observe()` to redact sensitive inputs from span attributes:
+- **Named parameters:** Pass parameter names, e.g. `skipArgs: ['password']` redacts the `password` parameter (and omits `function.args` capture if parameter names cannot be resolved).
 - **Positional arguments:** Pass zero-based string indexes, e.g. `skipArgs: ['1']` redacts the second argument.
 - **Object properties:** Pass property names, e.g. `skipArgs: ['password', 'apiKey']` redacts matching keys in object arguments and nested properties.
 

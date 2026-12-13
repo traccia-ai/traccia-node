@@ -84,7 +84,10 @@ function createWrapper(fn: any, options: ObserveOptions, defaultName: string) {
         // Capture arguments safely
         const skipArgsList = options.skipArgs || options.skip_args;
         try {
-            attributes['function.args'] = safeSerializeArgs(args, skipArgsList);
+            const serializedArgs = safeSerializeArgs(fn, args, skipArgsList);
+            if (serializedArgs !== undefined) {
+                attributes['function.args'] = serializedArgs;
+            }
         } catch {
             // Telemetry capture failures must not stop ordinary application execution
         }
