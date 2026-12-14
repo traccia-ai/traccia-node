@@ -276,6 +276,27 @@ function keyArguments(args: unknown[], config: IdempotencyConfig): Record<string
     }
 }
 
+// Keys a framework puts in the context object it passes after a tool's input (Vercel AI SDK, OpenAI
+// Agents, LangChain, MCP), so that object stays out of the key.
+const FRAMEWORK_EXTRA_KEYS = new Set([
+    'toolCallId', 'toolCall', 'abortSignal', 'signal', 'messages', 'experimental_context',
+    'runManager', 'callbacks', 'runId', 'configurable', ...MCP_EXTRA_DATA,
+]);
+
+/** Whether an argument after the first is framework plumbing (and the ones after it too), not data. */
+function isPlumbing(value: unknown): boolean {
+    if (value === undefined || typeof value === 'function') return true;
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    if (!isPlainObject(value)) return true; // a class instance: a run manager, an AbortSignal, a client
+    return Object.keys(value).some((k) => FRAMEWORK_EXTRA_KEYS.has(k));
+}
+
+/** The arguments after the first that are data: up to the first one that is plumbing. */
+function dataArguments(args: unknown[]): unknown[] {
+    const end = args.findIndex((a, i) => i > 0 && isPlumbing(a));
+    return args.slice(1, end < 0 ? undefined : end);
+}
+
 function keyedArgument(args: unknown[], keyFields: string[] | undefined): Record<string, unknown> | Unkeyable {
     const first = args[0];
     if (first === undefined || first === null) {
@@ -283,13 +304,16 @@ function keyedArgument(args: unknown[], keyFields: string[] | undefined): Record
     }
     if (isPlainObject(first)) {
         if (isMcpRequestExtra(first)) return {};
-        return mastraInput(first) ?? first;
+        const input = mastraInput(first) ?? first;
+        // keyFields name exactly what is keyed; otherwise data after the input is keyed too, so
+        // transfer({ to: 'A' }, 10) and transfer({ to: 'A' }, 5000) never share a key.
+        const rest = keyFields ? [] : dataArguments(args);
+        return rest.length === 0 ? input : { args: [input, ...rest] };
     }
     if (keyFields) {
         return new Unkeyable('keyFields needs an object as the first argument');
     }
-    const end = args.findIndex((a, i) => i > 0 && a !== null && ['object', 'function', 'undefined'].includes(typeof a));
-    return { args: end < 0 ? args : args.slice(0, end) };
+    return { args: [first, ...dataArguments(args)] };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
