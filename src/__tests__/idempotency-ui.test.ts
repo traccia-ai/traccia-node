@@ -220,6 +220,13 @@ describe('dashboard idempotency settings', () => {
     });
   });
 
+  it('argNames key a dashboard-picked tool that takes positional arguments by name', async () => {
+    toolsByAgent.a1 = { transfer: {} };
+    const transfer = tool('transfer', (_account: string, _amount: number) => idempotencyKey(), { argNames: ['account', 'amount'] });
+    await transfer('A', 10);
+    expect(server.idempotency()[0]).toMatchObject({ key: deriveKey('a1', 'transfer', { account: 'A', amount: 10 }), source: 'ui' });
+  });
+
   it('ui settings override the code ones; code-only options are kept', async () => {
     toolsByAgent.a1 = { refund: { key_fields: ['order_id'], scope: 'workspace' } };
     const options: IdempotencyOptions = { idempotent: true, keyFields: ['amount'], keyExtra: () => ({ tenant: 't1' }) };

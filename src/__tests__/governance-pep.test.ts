@@ -3,7 +3,7 @@ import * as path from 'path';
 import { createHmac } from 'crypto';
 import axios, { AxiosInstance } from 'axios';
 import { shouldSkipHttp } from '../instrumentation/http-skip';
-import { IDEMPOTENCY_SPEC, observe, ObserveOptions, resolveIdempotency } from '../instrumentation/decorator';
+import { _resetPositionalWarningsForTests, IDEMPOTENCY_SPEC, observe, ObserveOptions, resolveIdempotency } from '../instrumentation/decorator';
 import { govern, GovernOptions } from '../governance/govern';
 import * as policy from '../governance/policy';
 import { coerceKeyTypes, DefiniteFailure, deriveKey, idempotencyKey, Unkeyable } from '../governance/idempotency';
@@ -792,6 +792,71 @@ describe('idempotent tools', () => {
   });
   afterEach(() => warn.mockRestore());
 
+  // Positional arguments key by name with argNames, as a Python tool with those parameters keys them.
+  describe('argNames', () => {
+    const K = (args: Record<string, unknown>, fields?: string[]) => deriveKey('a1', 'transfer', args, fields);
+    const transfer = (opts: Partial<GovernOptions> = {}) =>
+      idemTool('transfer', (..._args: unknown[]) => idempotencyKey(), { argNames: ['account', 'amount'], ...opts });
+    const keys = () => server.checks.map((c) => c.context.idempotency?.key ?? c.context.idempotency);
+    const positionWarnings = () => warn.mock.calls.filter((c) => String(c[0]).includes('argNames'));
+
+    it('keys positional arguments by name; a declared one left out or null is not keyed', async () => {
+      const tool = transfer();
+      await runIdentity(on, async () => {
+        await tool('A', 10);
+        await tool('A');
+        await tool('A', null);
+      });
+      expect(keys()).toEqual([K({ account: 'A', amount: 10 }), K({ account: 'A' }), K({ account: 'A' })]);
+    });
+
+    it('leaves out framework plumbing after the declared arguments; an extra data argument is unkeyable', async () => {
+      const tool = transfer();
+      await runIdentity(on, async () => {
+        await tool('A', 10, { toolCallId: 'c1' });
+        await tool('A', 10, 'extra').catch(() => undefined);
+      });
+      expect(keys()[0]).toBe(K({ account: 'A', amount: 10 }));
+      expect(server.checks[1].context.idempotency.unkeyable).toContain('argNames');
+    });
+
+    it('lets keyFields pick positional arguments by name', async () => {
+      const tool = transfer({ keyFields: ['account'] });
+      await runIdentity(on, async () => {
+        await tool('A', 10);
+        await tool('A', 5000);
+      });
+      expect(keys()).toEqual(Array(2).fill(K({ account: 'A', amount: 10 }, ['account'])));
+    });
+
+    it('is checked when the tool is wrapped', () => {
+      const wrap = (opts: Record<string, unknown>) => () => govern({ name: 't', asType: 'tool', ...opts })(() => undefined);
+      expect(wrap({ argNames: 'account' })).toThrow('argNames');
+      expect(wrap({ argNames: ['a', 'a'] })).toThrow('argNames');
+      expect(wrap({ argNames: ['a b'] })).toThrow('argNames');
+      expect(wrap({ argNames: ['__proto__'] })).toThrow('argNames');
+      expect(wrap({ argNames: ['a'], idempotent: true, keyFields: ['b'] })).toThrow('keyFields');
+      expect(wrap({ argNames: ['a'], asType: 'span' })).toThrow('argNames');
+      expect(wrap({ argNames: ['a'] })).not.toThrow(); // a tool picked in the dashboard may need it
+      expect(() => observe({ argNames: ['a'] } as never)).toThrow('govern');
+    });
+
+    it('warns once per tool keyed by position without argNames, and not otherwise', async () => {
+      _resetPositionalWarningsForTests();
+      const bare = idemTool('bare', (..._args: unknown[]) => idempotencyKey());
+      const named = transfer();
+      const objectTool = idemTool('obj', (_args: { a: number }) => idempotencyKey());
+      await runIdentity(on, async () => {
+        await bare('A', 10);
+        await bare('B', 5);
+        await named('A', 10);
+        await objectTool({ a: 1 });
+      });
+      expect(positionWarnings()).toHaveLength(1);
+      expect(String(positionWarnings()[0][0])).toContain("'bare'");
+    });
+  });
+
   describe('lifecycle', () => {
     it('checks, binds the downstream key across awaits, and commits', async () => {
       const seen: { key?: string; attrs?: Record<string, unknown> } = {};
@@ -1011,10 +1076,20 @@ describe('idempotent tools', () => {
   describe('shared call vectors', () => {
     const fixture = JSON.parse(
       fs.readFileSync(path.join(__dirname, 'fixtures', 'idempotency_vectors.json'), 'utf8'),
-    ) as { calls: Array<{ name: string; tool: string; key_fields?: string[]; passed: Record<string, unknown>; keyed: Record<string, unknown> }> };
+    ) as {
+      calls: Array<{
+        name: string; tool: string; params: Array<{ name: string }>; key_fields?: string[];
+        passed?: Record<string, unknown>; positional?: unknown[]; keyed: Record<string, unknown>;
+      }>;
+    };
     test.each(fixture.calls.map((c) => [c.name, c] as const))('%s', async (_name, c) => {
-      const tool = idemTool(c.tool, (_input: Record<string, unknown>) => idempotencyKey(), c.key_fields ? { keyFields: c.key_fields } : {});
-      await runIdentity(on, () => tool(c.passed));
+      // A positional call names its parameters with argNames, as the Python function declares them.
+      const opts: Partial<GovernOptions> = {
+        ...(c.key_fields ? { keyFields: c.key_fields } : {}),
+        ...(c.positional ? { argNames: c.params.map((p) => p.name) } : {}),
+      };
+      const tool = idemTool(c.tool, (..._args: unknown[]) => idempotencyKey(), opts);
+      await runIdentity(on, () => (c.positional ? tool(...c.positional) : tool(c.passed)));
       expect(server.checks[0].context.idempotency.key).toBe(deriveKey('a1', c.tool, c.keyed));
     });
   });
@@ -1055,7 +1130,7 @@ describe('idempotent tools', () => {
       ['drifting argument types alike with keyTypes', { keyTypes },
         () => [[typed], [{ order_id: 123, amount: '10.50', refund_all: 'TRUE' }]], Array(2).fill(K(coerceKeyTypes(typed, keyTypes)))],
       ['an unkeyable argument: unkeyable, with its reason', {}, () => [[{ client: new Map(), to: 'x@y.z' }]], [unkeyable('client is Map')]],
-      ['keyFields with a string argument: unkeyable', { keyFields: ['to'] }, () => [['x@y.z']], [unkeyable('keyFields needs an object as the first argument')]],
+      ['keyFields with a string argument: unkeyable', { keyFields: ['to'] }, () => [['x@y.z']], [unkeyable('keyFields needs an object as the first argument, or argNames')]],
       // only the error's type goes on the wire, never its message
       ['a throwing keyExtra: unkeyable by its type',
         { keyExtra: () => { throw new RangeError('secret-tenant-id'); } }, () => [[{ order_id: 'o1' }]], [unkeyable('RangeError while computing keyExtra')]],

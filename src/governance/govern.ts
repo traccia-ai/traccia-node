@@ -3,12 +3,14 @@
  */
 
 import {
+  ARG_NAMES,
   IDEMPOTENCY_OPTIONS,
   IDEMPOTENCY_SPEC,
   IdempotencyOptions,
   InternalObserveOptions,
   observe,
   ObserveOptions,
+  resolveArgNames,
   resolveIdempotency,
   spanTypeOf,
 } from '../instrumentation/decorator';
@@ -51,6 +53,7 @@ function createGovernWrapper(
   const observeOptions: InternalObserveOptions = { ...toolOptions };
   for (const option of IDEMPOTENCY_OPTIONS) delete (observeOptions as Record<string, unknown>)[option];
   observeOptions[IDEMPOTENCY_SPEC] = idempotency;
+  observeOptions[ARG_NAMES] = resolveArgNames(toolOptions);
   const observedFn = observe(observeOptions)(fn) as AnyFn;
   const agentName = observeOptions.attributes?.['agent.name'] as string | undefined;
   // A tool joins the governed run it is called in, unless it names its own agent or fail mode.

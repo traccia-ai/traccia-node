@@ -61,6 +61,14 @@ export interface IdempotencyOptions {
     inFlightWaitMs?: number;
     /** Convert these fields before keying, so 123 and '123' key the same; the tool gets the originals. */
     keyTypes?: Record<string, KeyType>;
+    /**
+     * The tool's parameter names, in order, for a tool that takes positional arguments:
+     * `transfer('A', 10)` with `['account', 'amount']` keys as `{ account: 'A', amount: 10 }`, the
+     * same key a Python tool `transfer(account, amount)` gets. Without it such a call keys as
+     * `{ args: [...] }`. Names are not read from the function: bundlers rename parameters. Also for
+     * a tool picked in the dashboard, so it needs no `idempotent: true`.
+     */
+    argNames?: string[];
 }
 
 // The Record type fails to compile when a name is missing or extra.
@@ -74,6 +82,7 @@ const IDEMPOTENCY_OPTION_NAMES: Record<keyof IdempotencyOptions, true> = {
     keyExtra: true,
     inFlightWaitMs: true,
     keyTypes: true,
+    argNames: true,
 };
 
 export const IDEMPOTENCY_OPTIONS = Object.keys(IDEMPOTENCY_OPTION_NAMES) as ReadonlyArray<keyof IdempotencyOptions>;
@@ -81,8 +90,34 @@ export const IDEMPOTENCY_OPTIONS = Object.keys(IDEMPOTENCY_OPTION_NAMES) as Read
 /** Internal: the option under which govern() hands observe() a tool's checked idempotency settings. */
 export const IDEMPOTENCY_SPEC: unique symbol = Symbol('traccia.idempotencySpec');
 
+/** Internal: the option under which govern() hands observe() a tool's checked argNames. */
+export const ARG_NAMES: unique symbol = Symbol('traccia.argNames');
+
 /** observe()'s options as govern() passes them. */
-export type InternalObserveOptions = ObserveOptions & { [IDEMPOTENCY_SPEC]?: IdempotencyConfig };
+export type InternalObserveOptions = ObserveOptions & {
+    [IDEMPOTENCY_SPEC]?: IdempotencyConfig;
+    [ARG_NAMES]?: readonly string[];
+};
+
+const ARG_NAME = /^[A-Za-z_$][\w$]*$/;
+
+/** A tool's checked `argNames`, or undefined when none are set. Throws when they cannot key calls. */
+export function resolveArgNames(options: ToolOptions): readonly string[] | undefined {
+    const names: unknown = options.argNames;
+    if (names == null) return undefined;
+    if (!Array.isArray(names) || names.length === 0) {
+        throw new TypeError('argNames must be a non-empty array of parameter names');
+    }
+    const list = Array.from(names as unknown[]);
+    for (const name of list) {
+        if (typeof name !== 'string' || !ARG_NAME.test(name) || name === '__proto__') {
+            throw new TypeError(`argNames: ${JSON.stringify(name)} is not a parameter name`);
+        }
+    }
+    if (new Set(list).size !== list.length) throw new TypeError('argNames must not repeat a name');
+    if (spanTypeOf(options) !== 'tool') throw new Error("argNames requires asType 'tool'");
+    return Object.freeze(list as string[]);
+}
 
 export const DEFAULT_IN_FLIGHT_WAIT_MS = 30_000;
 
@@ -227,6 +262,11 @@ export function resolveIdempotency(fn: any, options: ToolOptions): IdempotencyCo
     if (keyFields != null && keyFields.length === 0) {
         throw new Error('keyFields must name at least one field');
     }
+    const argNames = resolveArgNames(options);
+    const unnamed = argNames && keyFields?.find((f) => !argNames.includes(f.endsWith('?') ? f.slice(0, -1) : f));
+    if (unnamed !== undefined) {
+        throw new Error(`keyFields: '${unnamed}' is not in argNames`);
+    }
     const kind = fn?.constructor?.name;
     if (kind === 'GeneratorFunction' || kind === 'AsyncGeneratorFunction') {
         throw new TypeError('idempotent tools cannot be generators in v1');
@@ -268,9 +308,14 @@ function mastraInput(value: Record<string, unknown>): Record<string, unknown> | 
 }
 
 /** The key material: a plain-object first argument, `{}` for none, else `{ args }` up to the first non-primitive. */
-function keyArguments(args: unknown[], config: IdempotencyConfig): Record<string, unknown> | Unkeyable {
+function keyArguments(
+    args: unknown[],
+    config: IdempotencyConfig,
+    argNames: readonly string[] | undefined,
+    tool: string,
+): Record<string, unknown> | Unkeyable {
     try {
-        const material = keyedArgument(args, config.keyFields);
+        const material = argNames ? namedArguments(args, argNames) : keyedArgument(args, config.keyFields, tool);
         return material instanceof Unkeyable ? material : coerceKeyTypes(material, config.keyTypes);
     } catch (error) {
         return unkeyableFrom(error, 'keying arguments'); // e.g. a Proxy trap
@@ -298,7 +343,42 @@ function dataArguments(args: unknown[]): unknown[] {
     return args.slice(1, end < 0 ? undefined : end);
 }
 
-function keyedArgument(args: unknown[], keyFields: string[] | undefined): Record<string, unknown> | Unkeyable {
+/** Positional arguments by their declared names; plumbing after them is left out, as in keyedArgument. */
+function namedArguments(args: unknown[], argNames: readonly string[]): Record<string, unknown> | Unkeyable {
+    const named: Record<string, unknown> = {};
+    for (let i = 0; i < args.length; i++) {
+        if (i < argNames.length) {
+            named[argNames[i]] = args[i];
+        } else if (isPlumbing(args[i])) {
+            break;
+        } else {
+            return new Unkeyable(`argument ${i + 1} has no name in argNames`);
+        }
+    }
+    return named;
+}
+
+const warnedPositional = new Set<string>();
+
+/** A call keyed as `{ args: [...] }`; a Python tool with named parameters keys by name instead. */
+function keyedByPosition(tool: string, material: { args: unknown[] }): { args: unknown[] } {
+    if (!warnedPositional.has(tool)) {
+        warnedPositional.add(tool);
+        console.warn(
+            `[traccia] idempotent tool '${tool}' takes positional arguments, so its calls key as { args: [...] } ` +
+                'and get different keys from a Python tool with named parameters. Pass one object argument, or ' +
+                'set argNames to the parameter names.',
+        );
+    }
+    return material;
+}
+
+/** Test hook: forget which tools were warned about positional keys. */
+export function _resetPositionalWarningsForTests(): void {
+    warnedPositional.clear();
+}
+
+function keyedArgument(args: unknown[], keyFields: string[] | undefined, tool: string): Record<string, unknown> | Unkeyable {
     const first = args[0];
     if (first === undefined || first === null) {
         return {};
@@ -309,16 +389,17 @@ function keyedArgument(args: unknown[], keyFields: string[] | undefined): Record
         // keyFields name exactly what is keyed; otherwise data after the input is keyed too, so
         // transfer({ to: 'A' }, 10) and transfer({ to: 'A' }, 5000) never share a key.
         const rest = keyFields ? [] : dataArguments(args);
-        return rest.length === 0 ? input : { args: [input, ...rest] };
+        return rest.length === 0 ? input : keyedByPosition(tool, { args: [input, ...rest] });
     }
     if (keyFields) {
-        return new Unkeyable('keyFields needs an object as the first argument');
+        return new Unkeyable('keyFields needs an object as the first argument, or argNames');
     }
-    return { args: [first, ...dataArguments(args)] };
+    return keyedByPosition(tool, { args: [first, ...dataArguments(args)] });
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function createWrapper(fn: any, options: ObserveOptions, defaultName: string, idempotency: IdempotencyConfig | undefined) {
+    const argNames = (options as InternalObserveOptions)[ARG_NAMES];
     const params = options.skipArgs && options.skipArgs.length > 0 ? parameterNames(fn) : [];
 
     /** This call's idempotency under the code config plus the run's dashboard settings; undefined if none. */
@@ -335,7 +416,7 @@ function createWrapper(fn: any, options: ObserveOptions, defaultName: string, id
         span.setAttribute('tool.idempotency_source', source);
         if (idempotency !== undefined) span.setAttribute('tool.idempotent_in_code', true);
         const keyExtra = config.keyExtra;
-        const material = keyArguments(args, config);
+        const material = keyArguments(args, config, argNames, name);
         return {
             config,
             source,
