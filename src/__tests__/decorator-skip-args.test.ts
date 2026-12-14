@@ -51,7 +51,7 @@ describe('observe({ skipArgs })', () => {
 });
 
 describe('parameterNames', () => {
-    const names = (fn: unknown) => parameterNames(fn).map((p) => p && (p.rest ? `...${p.name}` : p.name));
+    const names = (fn: unknown) => parameterNames(fn)!.map((p) => p && (p.rest ? `...${p.name}` : p.name));
 
     it('reads plain, default, rest and destructured parameters', () => {
         /* eslint-disable @typescript-eslint/no-unused-vars */
@@ -60,6 +60,22 @@ describe('parameterNames', () => {
         }
         /* eslint-enable @typescript-eslint/no-unused-vars */
         expect(names(f)).toEqual(['a', 'b', null, '...rest']);
+    });
+
+    it('keeps a "//" inside a default value, which is not a comment', () => {
+        /* eslint-disable @typescript-eslint/no-unused-vars */
+        function f(token: unknown, url = 'https://api', /* a, */ n = 1) {
+            return token;
+        }
+        /* eslint-enable @typescript-eslint/no-unused-vars */
+        expect(names(f)).toEqual(['token', 'url', 'n']);
+    });
+
+    it('returns null for a function whose source cannot be read, such as a bound one', () => {
+        function f(token: unknown) {
+            return token;
+        }
+        expect(parameterNames(f.bind(null))).toBeNull();
     });
 });
 
@@ -73,5 +89,9 @@ describe('applySkipArgs', () => {
         const arg = { secret: 1, q: 'x' };
         expect(applySkipArgs([arg, { toolCallId: 'c' }], ['secret'], [])).toEqual([{ q: 'x' }, { toolCallId: 'c' }]);
         expect(arg).toEqual({ secret: 1, q: 'x' });
+    });
+
+    it('records no positional value when the parameter names are unknown', () => {
+        expect(applySkipArgs(['tok-secret', { secret: 1, q: 'x' }], ['token', 'secret'], null)).toEqual([{ q: 'x' }]);
     });
 });
