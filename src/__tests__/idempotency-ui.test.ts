@@ -117,6 +117,26 @@ describe('dashboard idempotency settings', () => {
     expect(server.outcomes()).toEqual(['commit']);
   });
 
+  it('ui settings from the last answer still apply when the status check goes unanswered', async () => {
+    toolsByAgent.a1 = { refund: {} };
+    const refund = tool('refund', (args: { order_id: string }) => args.order_id);
+    const run = (orderId: string) =>
+      govern({ policyFailMode: 'open' })(async () => {
+        await refund({ order_id: orderId });
+      })().catch(() => undefined);
+    await run('o1');
+    const later = Date.now() + 120_000; // the cached answer has expired
+    const now = jest.spyOn(Date, 'now').mockReturnValue(later);
+    statusCode = 503;
+    try {
+      await run('o2');
+    } finally {
+      now.mockRestore();
+    }
+    expect(statusGets).toHaveLength(2);
+    expect(server.checks.map((c) => c.action.idempotent)).toEqual([true, true]);
+  });
+
   it('ui settings override the code ones; code-only options are kept', async () => {
     toolsByAgent.a1 = { refund: { key_fields: ['order_id'], scope: 'workspace' } };
     const options: IdempotencyOptions = { idempotent: true, keyFields: ['amount'], keyExtra: () => ({ tenant: 't1' }) };

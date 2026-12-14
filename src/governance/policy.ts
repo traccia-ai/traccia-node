@@ -118,11 +118,20 @@ interface CacheEntry {
 
 class AgentStatusCache {
   private cache = new Map<string, CacheEntry>();
+  // The last idempotency settings Traccia gave each key, kept past the TTL: when a status goes
+  // unanswered, a tool the dashboard marked idempotent is still treated as one.
+  private last = new Map<string, IdempotencyTools>();
 
   constructor(public ttlSeconds = 60) {}
 
   clear(): void {
     this.cache.clear();
+    this.last.clear();
+  }
+
+  /** The idempotency settings of the key's last answer, however old. */
+  lastTools(key: string): IdempotencyTools | undefined {
+    return this.last.get(key);
   }
 
   get(key: string): { status: string; policyId?: string; idempotencyTools: IdempotencyTools } | undefined {
@@ -145,6 +154,7 @@ class AgentStatusCache {
     idempotencyTools: IdempotencyTools = NO_TOOLS,
   ): void {
     this.cache.set(key, { timestamp: Date.now(), status, policyId, sentAt, idempotencyTools });
+    this.last.set(key, idempotencyTools);
   }
 
   sentAt(key: string): number {
@@ -394,6 +404,8 @@ export async function checkAgentStatus(
     throw rejectedError(result.status);
   }
   if (result.outcome === 'unavailable') {
+    const lastTools = statusCache.lastTools(key);
+    if (storeSettings && lastTools !== undefined) storeIdempotencyTools(lastTools);
     const mode = failMode.resolve(ident, override ?? govConfig.policyFailMode);
     if (mode === 'open') {
       console.warn(
