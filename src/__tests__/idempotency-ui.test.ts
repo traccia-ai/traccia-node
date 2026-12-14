@@ -5,7 +5,7 @@ import { govern, GovernOptions } from '../governance/govern';
 import * as policy from '../governance/policy';
 import { _resetUiSettingsForTests } from '../governance/idempotency-ui';
 import { deriveKey, idempotencyKey } from '../governance/idempotency';
-import { _resetPepStateForTests, _setPepHttpClientForTests } from '../governance/pep';
+import { _resetPepStateForTests, _setPepHttpClientForTests, checkPolicy } from '../governance/pep';
 import * as spanContext from '../context/context';
 import type { IdempotencyOptions } from '../index';
 
@@ -21,16 +21,32 @@ jest.mock('../config/config', () => ({
 
 const TOKEN = 'tok';
 
-/** Records checks and settles; an idempotent check gets a reservation, so it settles. */
+/**
+ * Records checks and settles; an idempotent check gets a reservation, so it settles. Like the
+ * dashboard, a check of a tool `coldTools` lists, sent unmarked by an SDK with the
+ * idempotency_tools capability, is answered with that tool's settings.
+ */
 class PolicyServer {
   checks: Array<Record<string, any>> = [];
   settles: Array<Record<string, any>> = [];
+  checkCaps: Array<string | undefined> = [];
+  coldTools: Record<string, unknown> = {};
+  /** A broken server: every check of a cold tool gets settings, whatever it asked. */
+  alwaysSettings = false;
 
   client(): AxiosInstance {
     return {
-      post: async (url: string, body: Record<string, any>) => {
+      post: async (url: string, body: Record<string, any>, config?: { headers?: Record<string, string> }) => {
         if (url.endsWith('/check')) {
           this.checks.push(body);
+          const caps = config?.headers?.['X-Traccia-Caps'];
+          this.checkCaps.push(caps);
+          const name = body.action.name as string;
+          const asked = caps === 'idempotency_tools' && !body.action.idempotent;
+          if (name in this.coldTools && (asked || this.alwaysSettings)) {
+            return { status: 200, data: { id: 's', effect: 'deny', would_have: false, reasons: ['idempotency_settings'],
+              obligations: { idempotency_denied: 'idempotency_settings', idempotency_settings: { [name]: this.coldTools[name] } } } };
+          }
           const obligations: Record<string, unknown> = {};
           const idem = body.context?.idempotency || {};
           if (idem.key) obligations.idempotency = { key: idem.key, token: TOKEN, window_s: 3600 };
@@ -135,6 +151,73 @@ describe('dashboard idempotency settings', () => {
     }
     expect(statusGets).toHaveLength(2);
     expect(server.checks.map((c) => c.action.idempotent)).toEqual([true, true]);
+  });
+
+  describe('cold start: the check answers a listed tool sent unmarked with its settings', () => {
+    const run = <T,>(body: () => Promise<T>) => govern({ policyFailMode: 'open' })(body)();
+    beforeEach(() => {
+      statusCode = 503; // no settings from the status
+    });
+
+    it('keys the call with the settings the check sends, as a warm process does', async () => {
+      server.coldTools = { refund: { key_fields: ['order_id'] } };
+      const refund = tool('refund', (_args: { order_id: string; amount: number }) => idempotencyKey());
+      const key = await run(() => refund({ order_id: 'o1', amount: 5 }));
+      const [first, second] = server.checks;
+      expect(first.action.idempotent).toBeUndefined();
+      expect(server.checkCaps).toEqual(['idempotency_tools', undefined]);
+      expect(second.action.idempotent).toBe(true);
+      expect(second.context.idempotency).toMatchObject({ key: deriveKey('a1', 'refund', { order_id: 'o1', amount: 5 }, ['order_id']), source: 'ui' });
+      expect(second.context.idempotency.recheck).toBeUndefined();
+      expect(key).toMatch(/^idk1_/);
+      expect(server.outcomes()).toEqual(['commit']);
+    });
+
+    it('keeps the settings for the rest of the run', async () => {
+      server.coldTools = { refund: {} };
+      const refund = tool('refund', (args: { order_id: string }) => args.order_id);
+      await run(async () => {
+        await refund({ order_id: 'o1' });
+        await refund({ order_id: 'o2' });
+      });
+      expect(server.checks.map((c) => Boolean(c.action.idempotent))).toEqual([false, true, true]);
+    });
+
+    it('checks a call the settings cannot key as unkeyable', async () => {
+      server.coldTools = { refund: { key_fields: ['order_ref'] } };
+      const refund = tool('refund', (args: { order_id: string }) => args.order_id);
+      await run(() => refund({ order_id: 'o1' }));
+      expect(server.idempotency()[1]?.unkeyable).toContain('order_ref');
+    });
+
+    it('leaves only the real decision on the span', async () => {
+      server.coldTools = { refund: {} };
+      const refund = tool('refund', (_args: { order_id: string }) => ({ ...spanContext.getCurrentSpan()!.attributes }));
+      const attrs = (await run(() => refund({ order_id: 'o1' }))) as Record<string, unknown>;
+      expect(attrs['traccia.policy.decision_id']).toBe('dec');
+      expect(attrs['traccia.policy.effect']).toBe('allow');
+      expect(attrs['traccia.policy.reason']).toBeUndefined(); // not the settings answer's reason
+    });
+
+    it('asks for settings once', async () => {
+      server.coldTools = { refund: {} };
+      server.alwaysSettings = true;
+      const ran: string[] = [];
+      const refund = tool('refund', (args: { order_id: string }) => {
+        ran.push(args.order_id);
+      });
+      const error = await run(() => refund({ order_id: 'o1' })).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(policy.AgentBlockedError);
+      expect(error).not.toBeInstanceOf(policy.ToolSettingsReply);
+      expect(server.checks).toHaveLength(2);
+      expect(ran).toEqual([]);
+    });
+
+    it('never asks for settings from a raw policy check', async () => {
+      server.coldTools = { refund: {} };
+      await checkPolicy({ action: { type: 'tool_call', name: 'refund' } }).catch(() => undefined);
+      expect(server.checkCaps).toEqual([undefined]);
+    });
   });
 
   it('ui settings override the code ones; code-only options are kept', async () => {

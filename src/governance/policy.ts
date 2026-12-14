@@ -67,6 +67,22 @@ export const IDEMPOTENCY_UNCONFIRMED = 'idempotency_unconfirmed';
 export const IDEMPOTENCY_IN_FLIGHT = 'idempotency_in_flight';
 export const IDEMPOTENCY_DENY_REASONS = [IDEMPOTENCY_REPEAT, IDEMPOTENCY_UNCONFIRMED, IDEMPOTENCY_IN_FLIGHT] as const;
 export type IdempotencyDenyReason = (typeof IDEMPOTENCY_DENY_REASONS)[number];
+export const IDEMPOTENCY_SETTINGS = 'idempotency_settings';
+
+/**
+ * A cold start: Traccia answered a tool sent unmarked with the dashboard's settings for it,
+ * because the SDK had none yet. `govern` keys the call with them and checks again; anywhere else
+ * it is a block, so a call never runs without its key.
+ */
+export class ToolSettingsReply extends AgentBlockedError {
+  tools: IdempotencyTools;
+
+  constructor(message: string, tools: IdempotencyTools, extras?: { decisionId?: string; reasons?: string[] }) {
+    super(message, extras);
+    this.name = 'ToolSettingsReply';
+    this.tools = tools;
+  }
+}
 
 /**
  * An idempotent tool was denied as a repeat of a call with the same key. `reason` is
@@ -254,7 +270,11 @@ function statusKey(apiKey: string, url: string): string {
 
 /** The answer's idempotency settings by tool name; malformed entries are left out. */
 function idempotencyToolsOf(answer: Record<string, unknown>): IdempotencyTools {
-  const tools = answer.idempotency_tools;
+  return toolSettingsFrom(answer.idempotency_tools);
+}
+
+/** Idempotency settings sent as {tool name: settings}; malformed entries are left out. */
+export function toolSettingsFrom(tools: unknown): IdempotencyTools {
   if (!isPlainObject(tools)) return NO_TOOLS;
   const out = new Map<string, Readonly<Record<string, unknown>>>();
   for (const [name, settings] of Object.entries(tools)) {

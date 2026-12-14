@@ -2,7 +2,8 @@
 import { getTracer } from '../auto';
 import { SpanStatus } from '../types';
 import { ATTR_GUARDRAIL_TRIGGERED, ATTR_GUARDRAIL_NAME, ATTR_GUARDRAIL_CATEGORY } from '../guardrails/constants';
-import { idempotencyTools } from '../config/runtime-config';
+import { IdempotencyTools, idempotencyTools, storeIdempotencyTools } from '../config/runtime-config';
+import { ToolSettingsReply } from '../governance/policy';
 import { governedToolCall, IdempotencyConfig, IdempotentToolCall, noteRetrievalAttributes, rememberToolResult } from '../governance/pep';
 import { effectiveSpec, missingUiKeyField, uiSettings } from '../governance/idempotency-ui';
 import { coerceKeyTypes, KEY_TYPES, KeyType, Unkeyable, isPlainObject, unkeyableFrom } from '../governance/idempotency-key';
@@ -325,9 +326,10 @@ function createWrapper(fn: any, options: ObserveOptions, defaultName: string, id
         span: { setAttribute(key: string, value: unknown): void },
         thisArg: unknown,
         args: unknown[],
+        received?: IdempotencyTools,
     ): IdempotentToolCall | undefined => {
         const name = options.name || defaultName;
-        const [config, source] = effectiveSpec(idempotency, uiSettings(idempotencyTools(), name), fn, name);
+        const [config, source] = effectiveSpec(idempotency, uiSettings(received ?? idempotencyTools(), name), fn, name);
         if (config === undefined) return undefined;
         span.setAttribute('tool.idempotent', true);
         span.setAttribute('tool.idempotency_source', source);
@@ -342,6 +344,32 @@ function createWrapper(fn: any, options: ObserveOptions, defaultName: string, id
             keyArguments: material instanceof Unkeyable ? material : (missingUiKeyField(config, material, name) ?? material),
             extra: keyExtra ? (): unknown => keyExtra.apply(thisArg, args) : undefined,
         };
+    };
+    /**
+     * Check, run and settle the tool call. When the check answers with the dashboard's settings for
+     * the tool (a cold start: it was sent unmarked), key the call with them and check once more;
+     * only the check is repeated, never the tool.
+     */
+    const governTool = async (
+        name: string,
+        toolArgs: Record<string, unknown>,
+        span: { setAttribute(key: string, value: unknown): void },
+        thisArg: unknown,
+        args: unknown[],
+    ): Promise<unknown> => {
+        let started = false;
+        const run = () => {
+            started = true;
+            return fn.apply(thisArg, args);
+        };
+        const call = idempotentCall(span, thisArg, args);
+        try {
+            return await governedToolCall(name, toolArgs, call, run, call === undefined);
+        } catch (error) {
+            if (!(error instanceof ToolSettingsReply) || started) throw error;
+            storeIdempotencyTools(new Map([...idempotencyTools(), ...error.tools]));
+            return governedToolCall(name, toolArgs, idempotentCall(span, thisArg, args, error.tools), run);
+        }
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return function (this: any, ...args: any[]) {
@@ -382,9 +410,7 @@ function createWrapper(fn: any, options: ObserveOptions, defaultName: string, id
                         ? (args[0] as Record<string, unknown>)
                         : { args };
                 const result =
-                    spanType === 'tool'
-                        ? await governedToolCall(name, toolArgs, idempotentCall(span, this, args), () => fn.apply(this, args))
-                        : await fn.apply(this, args);
+                    spanType === 'tool' ? await governTool(name, toolArgs, span, this, args) : await fn.apply(this, args);
                 if (spanType === 'tool') {
                     rememberToolResult(name, result, toolArgs);
                 }

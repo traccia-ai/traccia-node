@@ -28,7 +28,12 @@ import {
   IDEMPOTENCY_IN_FLIGHT,
   IdempotencyDenyReason,
   IdempotencyRepeatError,
+  CAPS,
+  CAPS_HEADER,
+  IDEMPOTENCY_SETTINGS,
   rejectedError,
+  ToolSettingsReply,
+  toolSettingsFrom,
 } from './policy';
 
 const CHECK_PATH = '/api/v1/policy/check';
@@ -393,6 +398,11 @@ export async function checkPolicy(input: {
   action: Record<string, unknown>;
   context?: Record<string, unknown>;
   resource?: Record<string, unknown>;
+  /**
+   * Internal (govern's check of a tool it sends unmarked): Traccia may answer with the dashboard's
+   * settings for the tool, thrown as ToolSettingsReply.
+   */
+  acceptToolSettings?: boolean;
 }): Promise<Record<string, unknown>> {
   const { apiKey, endpoint } = resolveClientCredentials();
   if (!apiKey || !endpoint) {
@@ -424,7 +434,7 @@ export async function checkPolicy(input: {
   let response: AxiosResponse<unknown>;
   try {
     response = await httpClient.post(`${base}${CHECK_PATH}`, payload, {
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: { Authorization: `Bearer ${apiKey}`, ...(input.acceptToolSettings ? { [CAPS_HEADER]: CAPS } : {}) },
     });
   } catch (error) {
     const status = axios.isAxiosError(error) ? error.response?.status : undefined;
@@ -455,6 +465,14 @@ export async function checkPolicy(input: {
     throw rejectedError(rejected);
   }
   failMode.noteAnswer(ident, decision, startedAt);
+  if (input.acceptToolSettings && decision.effect === 'deny') {
+    const obligations = (decision.obligations ?? {}) as Record<string, unknown>;
+    const tools = obligations.idempotency_denied === IDEMPOTENCY_SETTINGS ? toolSettingsFrom(obligations[IDEMPOTENCY_SETTINGS]) : undefined;
+    if (tools && tools.size > 0) {
+      // Not a decision on the call: the check that follows is, so nothing goes on the span.
+      throw new ToolSettingsReply(blockedMessage(decision), tools, { decisionId: decision.id as string | undefined, reasons: [IDEMPOTENCY_SETTINGS] });
+    }
+  }
   checkCredentials.set(decision, { apiKey, endpoint, agentId });
   cacheBudget(agentId, decision.remaining_budget_usd);
   stampSpan(decision);
@@ -897,6 +915,7 @@ export async function enforceToolCall(
   scope?: 'agent' | 'workspace',
   source: IdempotencySource = 'code',
   inCode = false,
+  acceptToolSettings = false,
 ): Promise<Record<string, unknown> | undefined> {
   if (!pepEnabled()) {
     return undefined;
@@ -917,7 +936,7 @@ export async function enforceToolCall(
     if (inCode) (context.idempotency as Record<string, unknown>).in_code = true;
     if (scope === 'workspace') action.idempotency_scope = 'workspace';
   }
-  return checkPolicy({ action, context });
+  return checkPolicy({ action, context, acceptToolSettings: acceptToolSettings && idempotency === undefined });
 }
 
 /** An idempotent tool's settings, resolved once when the tool is wrapped (see `govern`). */
@@ -1046,13 +1065,15 @@ export async function governedToolCall<T>(
   args: Record<string, unknown>,
   idempotency: IdempotentToolCall | undefined,
   run: () => T | PromiseLike<T>,
+  acceptToolSettings = false,
 ): Promise<T> {
   let decision: Record<string, unknown> | undefined;
   let callKey: string | undefined;
   let downstreamKey: string | undefined;
   let unkeyable: Unkeyable | undefined;
   if (!idempotency) {
-    decision = await enforceToolCall(name, args);
+    // A cold start may answer with the tool's settings (ToolSettingsReply), before `run` is called.
+    decision = await enforceToolCall(name, args, undefined, undefined, 'code', false, acceptToolSettings);
   } else {
     const { config } = idempotency;
     const source = idempotency.source ?? 'code';
