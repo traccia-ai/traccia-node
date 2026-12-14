@@ -1,3 +1,5 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { createHmac } from 'crypto';
 import axios, { AxiosInstance } from 'axios';
 import { shouldSkipHttp } from '../instrumentation/http-skip';
@@ -1001,6 +1003,19 @@ describe('idempotent tools', () => {
       }
       expect(define).toThrow(expected[1]);
       expect(define).toThrow(expected[0]);
+    });
+  });
+
+  // The calls shared with the Python SDK: a tool taking one object keys what the call passed,
+  // null left out, so both SDKs give the same key for the same call.
+  describe('shared call vectors', () => {
+    const fixture = JSON.parse(
+      fs.readFileSync(path.join(__dirname, 'fixtures', 'idempotency_vectors.json'), 'utf8'),
+    ) as { calls: Array<{ name: string; tool: string; key_fields?: string[]; passed: Record<string, unknown>; keyed: Record<string, unknown> }> };
+    test.each(fixture.calls.map((c) => [c.name, c] as const))('%s', async (_name, c) => {
+      const tool = idemTool(c.tool, (_input: Record<string, unknown>) => idempotencyKey(), c.key_fields ? { keyFields: c.key_fields } : {});
+      await runIdentity(on, () => tool(c.passed));
+      expect(server.checks[0].context.idempotency.key).toBe(deriveKey('a1', c.tool, c.keyed));
     });
   });
 

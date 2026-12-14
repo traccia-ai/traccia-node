@@ -17,7 +17,7 @@ const PYTHON_VECTOR_FILE = [process.env.TRACCIA_PY_DIR || path.join('..', 'tracc
   .map((dir) => path.resolve(__dirname, '..', '..', dir, 'tests', 'fixtures', 'idempotency_vectors.json'))
   .find((file) => fs.existsSync(file));
 // sha256 of the shared vector file (LF line endings). Update it together with the Python copy.
-const VECTOR_SHA256 = 'f2e98b6f8db27fedc3c0569f4b4e3e5b97e61784b27029249618d40b0c7e1def';
+const VECTOR_SHA256 = '1f3a6f91c43c41c09417d92f3fb39895db4911cb8477f4fd9f24144098c08607';
 
 interface Case {
   name: string;
