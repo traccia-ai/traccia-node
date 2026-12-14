@@ -1061,6 +1061,14 @@ export async function governedToolCall<T>(
     if (keyed instanceof Unkeyable) {
       unkeyable = keyed;
       decision = await enforceToolCall(name, args, { unkeyable: keyed.message }, config.scope, source, inCode);
+      if (unanswered(decision)) {
+        // Traccia would have denied it as unkeyable; without its answer, do not run it unkeyed.
+        throw new AgentBlockedError(
+          `Policy check could not complete, and this idempotent call cannot be keyed (${keyed.message}). ` +
+            'Blocking instead of running it unprotected.',
+          { reasons: [...((decision?.reasons as string[] | undefined) ?? []), DOWNSTREAM_KEY_UNKNOWN] },
+        );
+      }
     } else {
       const key = keyed;
       callKey = key;

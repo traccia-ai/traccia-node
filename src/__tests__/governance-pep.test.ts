@@ -848,6 +848,24 @@ describe('idempotent tools', () => {
       expect(server.checks).toHaveLength(1);
       expect(server.settles).toEqual([]);
     });
+
+    // Traccia would deny an unkeyable call; without its answer, it must not run unprotected either.
+    test.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+      ['a Map argument', {}, { client: new Map(), to: 'x@y.z' }],
+      ['a NaN argument', {}, { amount: NaN, to: 'x@y.z' }],
+      ['a throwing keyExtra', { keyExtra: () => { throw new RangeError('tenant'); } }, { to: 'x@y.z' }],
+    ])('blocks an unkeyable call (%s) when the dashboard is unreachable, even with the fail mode open', async (_label, opts, args) => {
+      server.check = new Error('connect ECONNREFUSED');
+      const ran: unknown[] = [];
+      const sendEmail = idemTool('send_email', (a: Record<string, unknown>) => {
+        ran.push(a);
+      }, opts);
+      const call = runIdentity({ ...on, pepFailMode: 'open' }, () => sendEmail(args));
+      await expect(call).rejects.toBeInstanceOf(AgentBlockedError);
+      await expect(call).rejects.toMatchObject({ reasons: expect.arrayContaining(['idempotency_downstream_key_unknown']) });
+      expect(ran).toEqual([]);
+      expect(server.settles).toEqual([]);
+    });
   });
 
   describe('settleByOutcome', () => {
