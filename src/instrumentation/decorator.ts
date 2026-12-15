@@ -5,6 +5,7 @@ import { ATTR_GUARDRAIL_TRIGGERED, ATTR_GUARDRAIL_NAME, ATTR_GUARDRAIL_CATEGORY 
 import { IdempotencyTools, idempotencyTools, storeIdempotencyTools } from '../config/runtime-config';
 import { ToolSettingsReply } from '../governance/policy';
 import { governedToolCall, IdempotencyConfig, IdempotentToolCall, noteRetrievalAttributes, rememberToolResult } from '../governance/pep';
+import { spanLocalRootId } from '../governance/evidence';
 import { effectiveSpec, missingUiKeyField, uiSettings } from '../governance/idempotency-ui';
 import { coerceKeyTypes, KEY_TYPES, KeyType, Unkeyable, isPlainObject, unkeyableFrom } from '../governance/idempotency-key';
 import { safeStringify } from '../utils/json-safe';
@@ -495,7 +496,7 @@ function createWrapper(fn: any, options: ObserveOptions, defaultName: string, id
                 if (spanType === 'tool') {
                     rememberToolResult(name, result, toolArgs);
                 }
-                noteRetrievalAttributes(span.context?.traceId, span.attributes);
+                noteRetrievalAttributes(span.context?.traceId, span.attributes, spanLocalRootId(span));
 
                 if (spanType === 'guardrail' && typeof result === 'boolean') {
                     span.setAttribute(ATTR_GUARDRAIL_TRIGGERED, result);

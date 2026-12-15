@@ -217,6 +217,28 @@ Use one or the other for a given call, not both. Guides for the [Vercel AI SDK](
 - **Coding agents, traced without the SDK:** [Claude Code](https://traccia.ai/docs/integrations/claude-code/), [Cursor](https://traccia.ai/docs/integrations/cursor/), [GitHub Copilot](https://traccia.ai/docs/integrations/github-copilot/)
 - **Any OTLP backend:** Grafana Tempo, Jaeger, Zipkin, SigNoz ([exporters](https://traccia.ai/docs/sdk/exporters/))
 
+### HTTP Middleware (Express & Fastify)
+
+`expressMiddleware()` and `fastifyPlugin()` extract incoming W3C `traceparent` / `tracestate` headers and, by default, honor the caller's sampling flag (`traceFlags`). This lets upstream trusted services propagate their sampling decision across service boundaries.
+
+For **public-facing endpoints**, leaving `trustRemoteSampling` at `true` allows external callers to influence whether a request is recorded by sending `traceparent` flags (`01` or `00`). Pass `trustRemoteSampling: false` to keep sampling decisions under your local `sampleRate` / `Sampler` control while preserving trace correlation:
+
+```typescript
+import express from 'express';
+import { expressMiddleware } from '@traccia/sdk';
+
+const app = express();
+app.use(expressMiddleware({ trustRemoteSampling: false }));
+```
+
+```typescript
+import fastify from 'fastify';
+import { fastifyPlugin } from '@traccia/sdk';
+
+const app = fastify();
+app.register(fastifyPlugin({ trustRemoteSampling: false }));
+```
+
 ## What needs an account
 
 | | Without an account | With a Traccia account |

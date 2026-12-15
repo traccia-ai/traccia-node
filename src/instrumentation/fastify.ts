@@ -5,7 +5,9 @@
  */
 
 import { getTracer } from '../auto';
-import { SpanStatus, ISpan } from '../types';
+import { SpanStatus, ISpan, ISpanContext } from '../types';
+import { extractHttpHeaders } from '../context';
+import { runWithSpan } from '../context/context';
 
 /**
  * Fastify-compatible request object.
@@ -70,6 +72,14 @@ export interface FastifyTracingOptions {
     includeQuery?: boolean;
     /** Custom span name function */
     spanName?: (req: FastifyRequest) => string;
+    /**
+     * Honor the incoming W3C `traceparent` sampling flag (`traceFlags`).
+     *
+     * Defaults to `true`, which is appropriate between trusted internal services.
+     * Set to `false` on public-facing endpoints so external callers cannot force
+     * or suppress recording, keeping sampling under local sampler control.
+     */
+    trustRemoteSampling?: boolean;
 }
 
 /**
@@ -98,17 +108,28 @@ function shouldIgnore(path: string, ignorePaths?: (string | RegExp)[]): boolean 
 /**
  * Create Fastify tracing plugin.
  *
+ * Extracts W3C `traceparent` / `tracestate` headers when present and honors
+ * the caller's sampling flag by default (`trustRemoteSampling: true`). For
+ * public-facing endpoints, pass `{ trustRemoteSampling: false }` to keep
+ * sampling decisions under local `sampleRate` / `Sampler` control.
+ *
  * @example
  * ```typescript
  * import fastify from 'fastify';
  * import { fastifyPlugin } from '@traccia/sdk';
  *
  * const app = fastify();
- * app.register(fastifyPlugin());
+ * app.register(fastifyPlugin({ trustRemoteSampling: false }));
  * ```
  */
 export function fastifyPlugin(options: FastifyTracingOptions = {}) {
-    const { ignorePaths, includeHeaders, includeQuery, spanName } = options;
+    const {
+        ignorePaths,
+        includeHeaders,
+        includeQuery,
+        spanName,
+        trustRemoteSampling = true,
+    } = options;
 
     return function tracciaPlugin(
         fastify: FastifyInstance,
@@ -132,7 +153,24 @@ export function fastifyPlugin(options: FastifyTracingOptions = {}) {
                 spanName?.(request) ||
                 `${request.method} ${request.routerPath || path}`;
 
-            const span = tracer.startSpan(name);
+            let parentContext: ISpanContext | undefined;
+            if (request.headers) {
+                parentContext = extractHttpHeaders(request.headers as Record<string, string>) || undefined;
+            }
+
+            const span = parentContext
+                ? tracer.startSpan(
+                      name,
+                      trustRemoteSampling
+                          ? { parentContext }
+                          : { parentContext, trustRemoteSampling: false }
+                  )
+                : tracer.startSpan(name);
+
+            span.isLocalRoot = true;
+            if (span.context?.spanId) {
+                span.localRootSpanId = span.context.spanId;
+            }
 
             // Set basic attributes
             span.setAttribute('span.type', 'TOOL');
@@ -171,7 +209,9 @@ export function fastifyPlugin(options: FastifyTracingOptions = {}) {
             (request as FastifyRequest & { _tracciaSpan?: ISpan; _tracciaStartTime?: number })._tracciaSpan = span;
             (request as FastifyRequest & { _tracciaStartTime?: number })._tracciaStartTime = startTime;
 
-            hookDone();
+            runWithSpan(span, () => {
+                hookDone();
+            });
         });
 
         // Hook: onResponse - end span
@@ -205,9 +245,12 @@ export function fastifyPlugin(options: FastifyTracingOptions = {}) {
                 span.recordException(error);
                 span.status = SpanStatus.ERROR;
                 span.statusDescription = error.message;
+                runWithSpan(span, () => {
+                    hookDone();
+                });
+            } else {
+                hookDone();
             }
-
-            hookDone();
         });
 
         done();
