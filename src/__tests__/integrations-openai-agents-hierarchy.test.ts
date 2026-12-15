@@ -454,7 +454,7 @@ describe('Span end time handed to OpenTelemetry', () => {
     const { Span } = require('../tracer/span');
     const { nsToHrTime } = require('../tracer/span');
     const { otel, ends } = fakeOtelSpan();
-    const s = new Span('s', otel, undefined, undefined, undefined, Date.now() * 1_000_000);
+    const s = new Span('s', otel, undefined, undefined, undefined, false, undefined, undefined, Date.now() * 1_000_000);
     s.end();
     expect(ends).toEqual([nsToHrTime(s.endTimeNs)]);
   });

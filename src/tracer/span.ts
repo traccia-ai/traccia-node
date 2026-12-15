@@ -6,7 +6,7 @@ import { Span as OTelSpan, SpanStatusCode } from '@opentelemetry/api';
 import type { AttributeValue, Attributes, HrTime } from '@opentelemetry/api';
 import { ISpan, SpanStatus, SpanEvent, ISpanContext } from '../types';
 import type { TracerProvider } from './provider';
-import { forgetTrace } from '../governance/evidence';
+import { forgetTrace, spanLocalRootId } from '../governance/evidence';
 
 /** True for a usable epoch-nanosecond timestamp. */
 export function isValidTimeNs(value: unknown): value is number {
@@ -35,20 +35,26 @@ export class Span implements ISpan {
   public endTimeNs?: number;
   public name: string;
   public parentSpanId?: string;
+  public otelSpan: OTelSpan;
+  public isRemoteParent: boolean;
+  public isLocalRoot: boolean;
+  public localRootSpanId?: string;
 
-  private otelSpan: OTelSpan;
-  private provider: TracerProvider;
+  private provider?: TracerProvider;
   private ended = false;
   /** The start was given, not read from the clock OpenTelemetry would use. */
   private explicitStart = false;
 
-  constructor(
+  public constructor(
     name: string,
     otelSpan: OTelSpan,
     provider?: TracerProvider,
     parentSpanId?: string,
     attributes?: Record<string, unknown>,
-    startTimeNs?: number,
+    isRemoteParent: boolean = false,
+    isLocalRoot?: boolean,
+    localRootSpanId?: string,
+    startTimeNs?: number
   ) {
     this.name = name;
     this.otelSpan = otelSpan;
@@ -61,6 +67,9 @@ export class Span implements ISpan {
     } else {
       this.startTimeNs = nowNs();
     }
+    this.isRemoteParent = isRemoteParent;
+    this.isLocalRoot = isLocalRoot ?? (parentSpanId === undefined || isRemoteParent);
+    this.localRootSpanId = localRootSpanId ?? (this.isLocalRoot ? otelSpan.spanContext().spanId : undefined);
   }
 
   get context(): ISpanContext {
@@ -69,7 +78,7 @@ export class Span implements ISpan {
       traceId: ctx.traceId,
       spanId: ctx.spanId,
       traceFlags: ctx.traceFlags,
-      traceState: ctx.traceState?.serialize()
+      traceState: ctx.traceState?.serialize() || undefined
     };
   }
 
@@ -148,8 +157,8 @@ export class Span implements ISpan {
     this.otelSpan.end(explicitEnd || this.explicitStart ? nsToHrTime(this.endTimeNs) : undefined);
 
     // The run is over once its local root span ends; drop its policy evidence.
-    if (!this.parentSpanId) {
-      forgetTrace(this.context?.traceId);
+    if (this.isLocalRoot) {
+      forgetTrace(this.context?.traceId, spanLocalRootId(this));
     }
   }
 

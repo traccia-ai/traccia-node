@@ -1,3 +1,5 @@
+import type { Span as OTelSpan } from '@opentelemetry/api';
+
 /**
  * Core types and interfaces for the tracing SDK.
  */
@@ -51,6 +53,10 @@ export interface ISpan {
   end(endTimeNs?: number): void;
   recordException(error: Error, attributes?: Record<string, unknown>): void;
   isRecording(): boolean;
+  otelSpan?: OTelSpan;
+  isRemoteParent?: boolean;
+  isLocalRoot?: boolean;
+  localRootSpanId?: string;
 }
 
 /**
@@ -63,6 +69,7 @@ export interface ITracer {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
       /** Start time in epoch nanoseconds; now if omitted. */
       startTimeNs?: number;
     }
@@ -74,6 +81,8 @@ export interface ITracer {
     options?: {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
+      parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): Promise<T> | T;
 }
