@@ -379,6 +379,71 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
     expect((processor as any).pending.size).toBe(0);
   });
 
+  // Review: a child held before its parent (both waiting on a missing grandparent) was
+  // released first and attached to the trace root although its parent was buffered.
+  const holdChildThenParent = (traceId: string) => {
+    processor.onTraceStart({ traceId, name: 'wf' });
+    processor.onSpanStart(span('child', traceId, 'parent', 'function', 'lookup'));
+    processor.onSpanStart(span('parent', traceId, 'grandparent', 'agent', 'triage'));
+    processor.onSpanEnd(span('child', traceId, 'parent', 'function', 'lookup'));
+    processor.onSpanEnd(span('parent', traceId, 'grandparent', 'agent', 'triage'));
+    processor.onTraceEnd({ traceId });
+  };
+  const expectChildUnderParentUnderRoot = () => {
+    const s = byName();
+    expect(s['agent.triage'].parentSpanId).toBe(s['wf'].context.spanId);
+    expect(s['agent.tool.lookup'].parentSpanId).toBe(s['agent.triage'].context.spanId);
+    expect(traceIds(ended)).toEqual(new Set([s['wf'].context.traceId]));
+    expect((processor as any).pending.size).toBe(0);
+    expect((processor as any).waitingOn.size).toBe(0);
+  };
+
+  it('forceFlush() releases a buffered parent before the child held ahead of it', () => {
+    holdChildThenParent('trace_order_ff');
+    processor.forceFlush();
+    expectChildUnderParentUnderRoot();
+  });
+
+  it('shutdown() releases a buffered parent before the child held ahead of it', () => {
+    holdChildThenParent('trace_order_sd');
+    processor.shutdown();
+    expectChildUnderParentUnderRoot();
+  });
+
+  it('a child\'s wait timing out first still releases its buffered parent first', async () => {
+    processor = new TracciaAgentsTracingProcessor({ parentWaitMs: 20 });
+    (processor as any).tracer = provider.getTracer('openai.agents');
+    holdChildThenParent('trace_order_timer');
+    await sleep(60);
+    expectChildUnderParentUnderRoot();
+  });
+
+  it('releases a chain of buffered spans top down, whatever order they were held in', () => {
+    processor.onTraceStart({ traceId: 'trace_chain', name: 'wf' });
+    processor.onSpanStart(span('c', 'trace_chain', 'b', 'custom', 'c'));
+    processor.onSpanStart(span('b', 'trace_chain', 'a', 'custom', 'b'));
+    processor.onSpanStart(span('a', 'trace_chain', 'missing', 'custom', 'a'));
+    processor.forceFlush();
+    for (const id of ['a', 'b', 'c']) processor.onSpanEnd(span(id, 'trace_chain', null, 'custom', id));
+    processor.onTraceEnd({ traceId: 'trace_chain' });
+    const s = byName();
+    expect(s['agent.custom.a'].parentSpanId).toBe(s['wf'].context.spanId);
+    expect(s['agent.custom.b'].parentSpanId).toBe(s['agent.custom.a'].context.spanId);
+    expect(s['agent.custom.c'].parentSpanId).toBe(s['agent.custom.b'].context.spanId);
+  });
+
+  it('releases spans whose parent ids form a loop without hanging', () => {
+    processor.onTraceStart({ traceId: 'trace_loop', name: 'wf' });
+    processor.onSpanStart(span('x', 'trace_loop', 'y', 'custom', 'x'));
+    processor.onSpanStart(span('y', 'trace_loop', 'x', 'custom', 'y'));
+    processor.forceFlush();
+    expect((processor as any).pending.size).toBe(0);
+    const spans = (processor as any).spanMap;
+    expect(spans.get('y').span.parentSpanId).toBeDefined(); // under the trace root
+    expect(spans.get('x').span.parentSpanId).toBe(spans.get('y').span.context.spanId);
+    processor.shutdown();
+  });
+
   it('bounds how many spans wait for a parent', () => {
     processor.onTraceStart({ traceId: 'trace_b', name: 'wf' });
     for (let i = 0; i < 1030; i++) {

@@ -246,10 +246,33 @@ export class TracciaAgentsTracingProcessor {
   }
 
   /**
-   * Stop waiting: start a held span under whatever its parent resolves to now (its
-   * parent, or the trace root if the parent never arrived), then replay its end.
+   * Stop waiting for a held span. If its parent is held too, the topmost held ancestor
+   * is released first: starting it releases its waiting children, so each span still
+   * starts under its own parent rather than the trace root. Applies to wait timeouts,
+   * eviction, and forceFlush()/shutdown(), whatever order the spans were held in.
    */
   private release(spanId: string): void {
+    let top = spanId;
+    const seen = new Set<string>([spanId]);
+    for (
+      let parentId = this.pending.get(top)?.parentId;
+      parentId !== undefined && this.pending.has(parentId) && !seen.has(parentId);
+      parentId = this.pending.get(top)?.parentId
+    ) {
+      // `seen` stops a parent-id loop in malformed callbacks.
+      seen.add(parentId);
+      top = parentId;
+    }
+    this.releaseOne(top);
+    // Normally already released through its ancestor; this covers the loop case.
+    if (top !== spanId) this.releaseOne(spanId);
+  }
+
+  /**
+   * Start one held span under whatever its parent resolves to now (its parent, or the
+   * trace root if the parent never arrived), then replay its end.
+   */
+  private releaseOne(spanId: string): void {
     const entry = this.pending.get(spanId);
     if (!entry) return;
     this.pending.delete(spanId);
