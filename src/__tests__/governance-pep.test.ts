@@ -7,6 +7,7 @@ import { _resetPositionalWarningsForTests, IDEMPOTENCY_SPEC, observe, ObserveOpt
 import { govern, GovernOptions } from '../governance/govern';
 import * as policy from '../governance/policy';
 import { coerceKeyTypes, DefiniteFailure, deriveKey, idempotencyKey, Unkeyable } from '../governance/idempotency';
+import { markPositional } from '../governance/idempotency-key';
 import { AgentBlockedError, ApprovalPending, GovernanceConfigError, IdempotencyRepeatError, pendingToolResult } from '../governance/policy';
 import {
   checkPolicy,
@@ -1096,6 +1097,8 @@ describe('idempotent tools', () => {
 
   describe('keyingThroughTheDecorator', () => {
     const K = (args: Record<string, unknown>) => deriveKey('a1', 't', args);
+    // Positional calls are keyed as { args: [...] } marked positional, apart from an object spelling that out.
+    const P = (positional: unknown[]) => deriveKey('a1', 't', markPositional({ args: positional }));
     const noop = async () => undefined;
     class RuntimeContext { registry = new Map(); }
     class Mastra { agents = {}; }
@@ -1111,16 +1114,16 @@ describe('idempotent tools', () => {
         () => [[{ order_id: 'o1' }], [{ order_id: 'o1' }, { toolCallId: 'c1', abortSignal: new AbortController().signal }]],
         Array(2).fill(K({ order_id: 'o1' }))],
       ['a first argument that is not an object, whatever follows', {},
-        () => [['order_1', { toolCall: { id: 'A' } }], ['order_1']], Array(2).fill(K({ args: ['order_1'] }))],
+        () => [['order_1', { toolCall: { id: 'A' } }], ['order_1']], Array(2).fill(P(['order_1']))],
       ['positional data arguments after one that is not an object, up to the first object', {},
         () => [['A', 10], ['A', 5000], ['A', 10, { toolCallId: 'x' }, 7], ['A', null, true]],
-        [K({ args: ['A', 10] }), K({ args: ['A', 5000] }), K({ args: ['A', 10] }), K({ args: ['A', null, true] })]],
+        [P(['A', 10]), P(['A', 5000]), P(['A', 10]), P(['A', null, true])]],
       ['data after a plain-object input, so the two transfers differ', {},
         () => [[{ to: 'A' }, 10], [{ to: 'A' }, 5000], [{ to: 'A' }, 10, { toolCallId: 'c1' }]],
-        [K({ args: [{ to: 'A' }, 10] }), K({ args: [{ to: 'A' }, 5000] }), K({ args: [{ to: 'A' }, 10] })]],
+        [P([{ to: 'A' }, 10]), P([{ to: 'A' }, 5000]), P([{ to: 'A' }, 10])]],
       ['a data object after a first argument that is not an object', {},
         () => [['A', { amount: 10 }], ['A', { amount: 5000 }]],
-        [K({ args: ['A', { amount: 10 }] }), K({ args: ['A', { amount: 5000 }] })]],
+        [P(['A', { amount: 10 }]), P(['A', { amount: 5000 }])]],
       ['with keyFields, the first object only', { keyFields: ['to'] },
         () => [[{ to: 'A', note: 'x' }, 10], [{ to: 'A', note: 'y' }, 5000]], Array(2).fill(deriveKey('a1', 't', { to: 'A', note: 'x' }, ['to']))],
       ['an MCP request extra (a tool with no input schema), like no argument', {},
@@ -1211,7 +1214,7 @@ describe('idempotent tools', () => {
     test.each<[string, Reply[], number | undefined, number[], { reason: string; alreadyDone: boolean } | null]>([
       ['the first call failed: waits, then runs', [IN_FLIGHT, IN_FLIGHT], undefined, [500, 1000], null],
       ['the first call succeeded: waits, then repeats', [IN_FLIGHT, denyReply(['idempotency_repeat'])], undefined, [500], { reason: 'idempotency_repeat', alreadyDone: true }],
-      ['still in flight: gives up after inFlightWaitMs', Array(50).fill(IN_FLIGHT), 5000, [500, 1000, 2000], { reason: 'idempotency_in_flight', alreadyDone: false }],
+      ['still in flight: gives up after inFlightWaitMs', Array(50).fill(IN_FLIGHT), 5000, [500, 1000, 2000, 1500], { reason: 'idempotency_in_flight', alreadyDone: false }],
     ])('%s', async (_label, script, inFlightWaitMs, slept, repeat) => {
       server.checkScript = [...script];
       const ran: number[] = [];
@@ -1230,6 +1233,23 @@ describe('idempotent tools', () => {
         expect(result).toBe('charged');
         expect(server.outcomes()).toEqual(['commit']);
       }
+    });
+
+    // The last pause is cut short to end at the deadline, so the whole wait is used (not ~half of it).
+    test.each<[string, number | undefined, number]>([
+      ['a 3000 ms wait', 3000, 3000],
+      ['the default 30 s wait', undefined, 30000],
+      ['a 0 ms wait', 0, 0],
+    ])('waits the full inFlightWaitMs, then stops: %s', async (_label, inFlightWaitMs, total) => {
+      server.checkScript = Array(200).fill(IN_FLIGHT);
+      const charge = idemTool('charge', (_args: { amount: number }) => 'charged', inFlightWaitMs === undefined ? {} : { inFlightWaitMs });
+      const result = await Promise.resolve(runIdentity(on, () => charge({ amount: 10 }))).catch((e: unknown) => e);
+      expect(result).toMatchObject({ reason: 'idempotency_in_flight', alreadyDone: false });
+      const waited = clock.slept.reduce((a, b) => a + b, 0);
+      expect(Math.abs(waited - total)).toBeLessThanOrEqual(1);
+      if (total === 0) expect(clock.slept).toEqual([]);
+      // one check after the final pause, none after the deadline
+      expect(server.checks).toHaveLength(clock.slept.length + 1);
     });
 
     it('fails at once, without waiting, when a tool calls itself with the same key under Block', async () => {

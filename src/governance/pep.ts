@@ -92,8 +92,9 @@ async function checkWaitingInFlight<T>(check: (recheck: boolean) => Promise<T>, 
       return await check(recheck);
     } catch (error) {
       const inFlight = error instanceof IdempotencyRepeatError && error.reason === IDEMPOTENCY_IN_FLIGHT;
-      pause = inFlightJitter(delay);
-      if (!inFlight || inFlightNow() + pause > deadline) throw error;
+      const left = deadline - inFlightNow();
+      if (!inFlight || left <= 0) throw error;
+      pause = Math.min(inFlightJitter(delay), left); // the last pause ends at the deadline
     }
     await inFlightSleep(pause);
     delay = Math.min(delay * 2, IN_FLIGHT_MAX_DELAY_MS);

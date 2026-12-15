@@ -203,6 +203,21 @@ export function _resetMissingFieldWarningsForTests(): void {
   warnedMissing.clear();
 }
 
+// Material built from positional arguments ({ args: [...] }). Marked outside the data, so one
+// object argument spelling out { args: [...] } never shares its key.
+const positionalMaterial = new WeakSet<object>();
+
+/** @internal Mark key material as built from positional arguments. */
+export function markPositional<T extends object>(material: T): T {
+  positionalMaterial.add(material);
+  return material;
+}
+
+/** @internal Whether key material was built from positional arguments. */
+export function isPositional(material: object): boolean {
+  return positionalMaterial.has(material);
+}
+
 /** `idk1_` + SHA-256 of the canonical call; null/undefined top-level args and `extra` add nothing. */
 export function deriveKey(
   agentId: string | undefined | null,
@@ -238,7 +253,8 @@ export function deriveKey(
   const kept = pick(names);
   const agent = enc(agentId ?? '', 'agent', 1);
   const extraMember = extra === undefined || extra === null ? '' : `,"extra":${enc(extra, 'keyExtra', 1)}`;
-  const material = `{"agent":${agent},"args":${enc(kept, '', 1)}${extraMember},"tool":${enc(tool, 'tool', 1)},"v":1}`;
+  const positionalMember = isPositional(args) ? ',"positional":true' : '';
+  const material = `{"agent":${agent},"args":${enc(kept, '', 1)}${extraMember}${positionalMember},"tool":${enc(tool, 'tool', 1)},"v":1}`;
   return KEY_PREFIX + createHash('sha256').update(material, 'utf8').digest('hex');
 }
 

@@ -8,6 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vm from 'vm';
 import { Unkeyable, coerceKeyTypes, canonicalJson, deriveKey, idempotencyKey, isUnconfirmed, bindKey } from '../governance/idempotency';
+import { markPositional } from '../governance/idempotency-key';
 import { jsonSafe, safeStringify } from '../utils/json-safe';
 import * as sdk from '../index';
 
@@ -17,7 +18,7 @@ const PYTHON_VECTOR_FILE = [process.env.TRACCIA_PY_DIR || path.join('..', 'tracc
   .map((dir) => path.resolve(__dirname, '..', '..', dir, 'tests', 'fixtures', 'idempotency_vectors.json'))
   .find((file) => fs.existsSync(file));
 // sha256 of the shared vector file (LF line endings). Update it together with the Python copy.
-const VECTOR_SHA256 = '5915428dcaa5d5905402024f03d0e5a89ab9907a3d93fa70a4fc4893e6c6a21d';
+const VECTOR_SHA256 = '7aba88e8ff7ed466ea0495c52bf10c2667fa1d7bfb4e7edc0859ee18dd4d2b1f';
 
 interface Case {
   name: string;
@@ -30,6 +31,8 @@ interface Case {
   canonical?: string;
   unkeyable?: boolean;
   python_only?: boolean;
+  /** Keyed from positional arguments (a Python *args parameter named args). */
+  positional?: boolean;
 }
 
 const VECTORS: { version: number; cases: Case[] } = JSON.parse(fs.readFileSync(VECTOR_FILE, 'utf8'));
@@ -89,6 +92,7 @@ describe('shared vectors', () => {
   test.each(SHARED.map((c) => [c.name, c] as const))('%s', (_name, c) => {
     let args = native(c.args) as Record<string, unknown>;
     if (c.key_types) args = coerceKeyTypes(args, c.key_types);
+    if (c.positional) args = markPositional(args);
     const extra = c.extra === undefined ? undefined : native(c.extra);
     const derive = () => deriveKey(c.agent ?? undefined, c.tool, args, c.key_fields, extra);
     if (c.unkeyable) {

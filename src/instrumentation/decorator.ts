@@ -7,7 +7,7 @@ import { ToolSettingsReply } from '../governance/policy';
 import { governedToolCall, IdempotencyConfig, IdempotentToolCall, noteRetrievalAttributes, rememberToolResult } from '../governance/pep';
 import { spanLocalRootId } from '../governance/evidence';
 import { effectiveSpec, missingUiKeyField, uiSettings } from '../governance/idempotency-ui';
-import { coerceKeyTypes, KEY_TYPES, KeyType, Unkeyable, isPlainObject, unkeyableFrom } from '../governance/idempotency-key';
+import { coerceKeyTypes, KEY_TYPES, KeyType, Unkeyable, isPlainObject, isPositional, markPositional, unkeyableFrom } from '../governance/idempotency-key';
 import { safeStringify } from '../utils/json-safe';
 import { applySkipArgs, parameterNames } from './skip-args';
 
@@ -317,7 +317,9 @@ function keyArguments(
 ): Record<string, unknown> | Unkeyable {
     try {
         const material = argNames ? namedArguments(args, argNames) : keyedArgument(args, config.keyFields, tool);
-        return material instanceof Unkeyable ? material : coerceKeyTypes(material, config.keyTypes);
+        if (material instanceof Unkeyable) return material;
+        const coerced = coerceKeyTypes(material, config.keyTypes);
+        return isPositional(material) ? markPositional(coerced) : coerced; // a copy keeps the mark
     } catch (error) {
         return unkeyableFrom(error, 'keying arguments'); // e.g. a Proxy trap
     }
@@ -371,7 +373,7 @@ function keyedByPosition(tool: string, material: { args: unknown[] }): { args: u
                 'set argNames to the parameter names.',
         );
     }
-    return material;
+    return markPositional(material);
 }
 
 /** Test hook: forget which tools were warned about positional keys. */

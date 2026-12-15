@@ -114,4 +114,19 @@ describe('TRC-308 low-severity findings', () => {
     });
     expect(server.outcomes()).toEqual(['unconfirmed']);
   });
+  it.each([
+    ['no key types', {}],
+    ['key types set', { keyTypes: { note: 'string' as const } }],
+  ])('keys a positional call apart from one object that spells it out (%s)', async (_label, opts) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const transfer = idemTool('transfer', (_first: any, _amount?: number) => 'ok', opts as Partial<GovernOptions>);
+    await runIdentity(on, async () => {
+      await transfer({ to: 'A' }, 10);
+      await transfer({ args: [{ to: 'A' }, 10] });
+    });
+    const [positional, spelled] = server.checks.map((c) => c.context.idempotency.key as string);
+    expect(positional).toMatch(/^idk1_/);
+    expect(spelled).toMatch(/^idk1_/);
+    expect(positional).not.toEqual(spelled);
+  });
 });
