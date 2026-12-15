@@ -1053,8 +1053,9 @@ function failureOutcome(error: unknown, config: IdempotencyConfig | undefined): 
   } catch {
     maybeDone = true;
   }
-  // An error leaving an inner tool says nothing definite about the tools around it.
-  if (error !== null && (typeof error === 'object' || typeof error === 'function')) settledByTool.add(error);
+  // An error leaving an inner idempotent tool says nothing definite about the tools around it. A
+  // tool with no key vouches for nothing, so it leaves the error as it is.
+  if (config && error !== null && (typeof error === 'object' || typeof error === 'function')) settledByTool.add(error);
   if (!maybeDone) return OUTCOME_RELEASE;
   return config?.releaseUnconfirmed ? OUTCOME_ABANDON : OUTCOME_UNCONFIRMED;
 }
@@ -1116,6 +1117,8 @@ export async function governedToolCall<T>(
       try {
         result = await bindKey(bindValue, run, call);
         const tag = Object.prototype.toString.call(result) as string;
+        // Generator functions are refused when wrapped, so this function's body ran before returning
+        // the generator and may have acted: the TypeError settles as unconfirmed and holds the key.
         if (idempotency?.refuseGenerators !== false && (tag === '[object Generator]' || tag === '[object AsyncGenerator]')) {
           throw new TypeError('idempotent tools cannot return generators in v1');
         }

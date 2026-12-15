@@ -170,7 +170,8 @@ function object(o: Record<string, unknown>, path: string, where: string, depth: 
   // Code point order == UTF-8 byte order; the default sort would use UTF-16 units.
   const keys = [...items.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   return '{' + keys.map(
-    (k) => JSON.stringify(k) + ':' + enc(items.get(k), path ? `${path}.${k}` : k, depth),
+    // Below the arguments a key is data (an email, an account id): never written into a reason.
+    (k) => JSON.stringify(k) + ':' + enc(items.get(k), path ? `${path}[key]` : k, depth),
   ).join(',') + '}';
 }
 
