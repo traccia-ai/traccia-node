@@ -36,9 +36,17 @@ export function computeCost(
   promptTokens: number,
   completionTokens: number,
   vendor?: string,
-  cacheReadTokens = 0
+  cacheReadTokens = 0,
+  cacheWriteTokens = 0,
 ): number | undefined {
-  return getResolver().compute(model, promptTokens, completionTokens, cacheReadTokens, 0, vendor);
+  return getResolver().compute(
+    model,
+    promptTokens,
+    completionTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    vendor,
+  );
 }
 
 function checkAndLogStaleness(generatedAt: string, ageDays: number | undefined): void {
