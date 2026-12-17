@@ -311,14 +311,8 @@ async function configureProvider(
     resourceAttributes['trace.debug'] = true;
   }
 
-  if (config.serviceRole) {
-    const providerAny = basicProvider as unknown as {
-      resource?: { attributes?: Record<string, unknown> };
-    };
-    if (providerAny.resource && providerAny.resource.attributes) {
-      providerAny.resource.attributes['traccia.service_role'] = config.serviceRole;
-    }
-  }
+  // The role reaches spans only through this attempt's exporter resource and enrichment
+  // processor, never the shared OTel provider, so a failed attempt's role cannot outlive it.
 
   // Parent-based head sampling at span creation: unsampled traces get
   // traceFlags 0 and every export processor drops them.

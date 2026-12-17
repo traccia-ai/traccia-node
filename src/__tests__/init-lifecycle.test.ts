@@ -9,6 +9,7 @@ import { getPromptApiBase, restorePromptsConfig, snapshotPromptsConfig } from '.
 import { getClientConfig, setClientConfig, clearClientConfig } from '../config/client-config';
 import { getResolver, setResolver, peekResolver, restoreResolver, CostResolver } from '../processor/cost-resolver';
 import { TracerProvider } from '../tracer/provider';
+import { AgentEnrichmentProcessor } from '../processor/agent-enricher';
 import { ISpanExporter, ISpanProcessor, SDKConfig } from '../types';
 
 jest.mock('../config/config', () => ({
@@ -605,6 +606,36 @@ describe('TRC-297 init lifecycle', () => {
       await fresh.forceFlush();
       const exported = exporter.export.mock.calls.flatMap((c) => c[0] as Array<{ name: string }>);
       expect(exported.map((sp) => sp.name)).toContain('after-failed-stop');
+    });
+  });
+
+  describe('service role of a failed init() (review)', () => {
+    /** The serviceRole each place that can carry it holds now: the OTel provider's resource and the enricher. */
+    const roles = (): { resource: unknown; enricher: unknown[] } => {
+      const provider = getTracerProvider();
+      const otel = provider.getOtelTracerProvider() as unknown as {
+        _resource?: { attributes?: Record<string, unknown> };
+      };
+      return {
+        resource: otel._resource?.attributes?.['traccia.service_role'],
+        enricher: processorsOf(provider)
+          .filter((p) => p instanceof AgentEnrichmentProcessor)
+          .map((p) => (p as unknown as { serviceRole?: string }).serviceRole),
+      };
+    };
+
+    it("a retry that omits serviceRole does not inherit the failed attempt's role", async () => {
+      mockLoadPricing.mockRejectedValueOnce(new Error('boom'));
+      await expect(init(cfg({ serviceRole: 'orchestrator' }))).rejects.toThrow('boom');
+      expect(roles()).toEqual({ resource: undefined, enricher: [] });
+
+      await init(cfg());
+      expect(roles()).toEqual({ resource: undefined, enricher: [undefined] });
+    });
+
+    it('a successful init() still passes the role to its enricher', async () => {
+      await init(cfg({ serviceRole: 'agent' }));
+      expect(roles().enricher).toEqual(['agent']);
     });
   });
 });
