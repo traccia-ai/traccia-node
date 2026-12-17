@@ -20,6 +20,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - A governance settle uses the API key, endpoint and agent its policy check used. A call settled during or after `stopTracing()`, which clears the `init()` credentials, is no longer skipped when those were the only credentials
 - The agent enricher prices a span the cost processor left unpriced with the span's `llm.vendor` and cached input tokens, as the cost processor does, so a Groq span is never priced at another provider's rate
+- `init()` called again while a first `init()` is still setting up now waits for it and returns the fully configured provider, instead of one with only some of its span processors (no exporter yet). `isTracingStarted()` is true only once setup has finished
+- A failed `init()` (for example a pricing or config error) no longer leaves the SDK marked as started with a partial provider that every later `init()` returned. The processors it added are removed and shut down, its sampler, client credentials, cost resolver, governance overrides (`statusCheckEndpoint`, `postBlockEndpoint`, `statusCacheTtlSeconds`, `policyFailMode`) and prompt settings are restored, so a retry with defaults no longer uses the failed attempt's endpoints, and the next `init()` sets up again. Calls waiting on the failed setup reject with its error
+- `init()` called while `stopTracing()` is in progress waits for the stop and starts a fresh provider, instead of returning the one being shut down. `stopTracing()`, or the SIGTERM/SIGINT hook, called while `init()` is setting up waits for it to finish, then stops
+- A `stopTracing()` whose shutdown fails (for example an exporter throwing on shutdown) still clears the stopped provider and marks tracing stopped, then rejects with the error. Before, the SDK stayed marked as started, and the next `init()` returned the stopped provider, which dropped every span
 
 ## [0.1.21] - 2026-11-21
 
