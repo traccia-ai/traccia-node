@@ -5,6 +5,7 @@
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import { createHash } from 'crypto';
 import { resolveClientCredentials } from '../config/client-config';
+import { asSdkTraffic } from '../context/sdk-traffic';
 import { govConfig } from './config';
 import * as failMode from './fail-mode';
 import type { PolicyFailMode } from './fail-mode';
@@ -174,15 +175,15 @@ function recordBlockAsync(
   status: string,
   policyId: string,
 ): void {
-  void httpClient
-    .post(
+  void asSdkTraffic(() =>
+    httpClient.post(
       url,
       { policy_id: policyId, block_type: status },
       { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 5000 },
-    )
-    .catch((err) => {
-      console.warn('[traccia.governance] Failed to record agent block to Traccia API:', err);
-    });
+    ),
+  ).catch((err) => {
+    console.warn('[traccia.governance] Failed to record agent block to Traccia API:', err);
+  });
 }
 
 /** Traccia refused the API key. No fail mode or override applies. */
@@ -219,7 +220,9 @@ async function fetchStatus(apiKey: string, baseUrl: string, url: string, agentId
   const startedAt = failMode.now();
   let response: AxiosResponse<unknown>;
   try {
-    response = await httpClient.get(url, { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 5000 });
+    response = await asSdkTraffic(() =>
+      httpClient.get(url, { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 5000 }),
+    );
   } catch (err) {
     const status = axios.isAxiosError(err) ? err.response?.status : undefined;
     if (status !== undefined && failMode.REJECT_STATUSES.includes(status)) {

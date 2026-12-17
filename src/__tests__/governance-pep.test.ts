@@ -362,6 +362,30 @@ describe('governance pep', () => {
     expect(post.mock.calls[0][1]).toHaveProperty('trace_id');
   });
 
+  it.each([
+    ['success', { actualUsd: 0.1 }],
+    ['estimate', { model: 'm', vendor: 'groq', inputTokens: 3, outputTokens: 0 }],
+    ['release (failure, abort or cancellation)', { release: true }],
+  ])('sends the check reservation_id on a %s settle, with reserved_usd for older servers', async (_name, opts) => {
+    const client = axios.create();
+    const post = jest.spyOn(client, 'post').mockResolvedValue({ status: 200, data: {} });
+    _setPepHttpClientForTests(client);
+    await runIdentity({ agentId: 'support', pepEnabled: true }, () =>
+      settlePolicy({ obligations: { reserved_usd: 0.25, reservation_id: 'rid-signed-token' } }, opts),
+    );
+    expect(post.mock.calls[0][1]).toMatchObject({ reservation_id: 'rid-signed-token', reserved_usd: 0.25 });
+  });
+
+  it('settles a check from an older server without a reservation_id', async () => {
+    const client = axios.create();
+    const post = jest.spyOn(client, 'post').mockResolvedValue({ status: 200, data: {} });
+    _setPepHttpClientForTests(client);
+    await runIdentity({ agentId: 'support', pepEnabled: true }, () =>
+      settlePolicy({ obligations: { reserved_usd: 0.25 } }, { actualUsd: 0.1 }),
+    );
+    expect(post.mock.calls[0][1]).not.toHaveProperty('reservation_id');
+  });
+
   it('settles a decision with the credentials and agent its check used', async () => {
     const client = axios.create();
     const post = jest.spyOn(client, 'post').mockResolvedValue({

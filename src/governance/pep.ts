@@ -6,6 +6,7 @@ import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import { resolveClientCredentials } from '../config/client-config';
 import { getAgentId, getConfig, pepEnabled } from '../config/runtime-config';
 import { getCurrentSpan } from '../context/context';
+import { asSdkTraffic } from '../context/sdk-traffic';
 import {
   lastReads,
   MAX_READS_PER_SCOPE,
@@ -380,9 +381,11 @@ export async function checkPolicy(input: {
   const startedAt = failMode.now();
   let response: AxiosResponse<unknown>;
   try {
-    response = await httpClient.post(`${base}${CHECK_PATH}`, payload, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
+    response = await asSdkTraffic(() =>
+      httpClient.post(`${base}${CHECK_PATH}`, payload, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      }),
+    );
   } catch (error) {
     const status = axios.isAxiosError(error) ? error.response?.status : undefined;
     if (status !== undefined && failMode.REJECT_STATUSES.includes(status)) {
@@ -467,10 +470,16 @@ export async function settlePolicy(
   decision: Record<string, unknown> | undefined,
   opts: SettleOptions = {},
 ): Promise<void> {
-  const reserved = (decision?.obligations as Record<string, unknown> | undefined)?.reserved_usd;
+  const obligations = decision?.obligations as Record<string, unknown> | undefined;
+  const reserved = obligations?.reserved_usd;
   if (reserved == null) {
     return;
   }
+  // The check's signed reservation id: the server settles exactly the counters that check
+  // charged, once, even if the policies or the key's environment changed in between.
+  // reserved_usd stays for servers that predate it.
+  const reservationId =
+    typeof obligations?.reservation_id === 'string' && obligations.reservation_id ? obligations.reservation_id : undefined;
   // The reservation belongs to the account and agent its check used, so settle there. This
   // also keeps a settle that starts after stopTracing() cleared the init() credentials working.
   const bound = decision ? checkCredentials.get(decision) : undefined;
@@ -482,20 +491,23 @@ export async function settlePolicy(
   const span = getCurrentSpan();
   try {
     const base = deriveBaseUrl(endpoint);
-    await httpClient.post(
-      `${base}${SETTLE_PATH}`,
-      {
-        agent_id: agentId,
-        trace_id: asOtelHex(span?.context?.traceId, 32),
-        reserved_usd: reserved,
-        actual_usd: opts.actualUsd,
-        release: Boolean(opts.release),
-        model: opts.model,
-        vendor: opts.vendor,
-        input_tokens: opts.inputTokens,
-        output_tokens: opts.outputTokens,
-      },
-      { headers: { Authorization: `Bearer ${apiKey}` } },
+    await asSdkTraffic(() =>
+      httpClient.post(
+        `${base}${SETTLE_PATH}`,
+        {
+          agent_id: agentId,
+          trace_id: asOtelHex(span?.context?.traceId, 32),
+          reserved_usd: reserved,
+          ...(reservationId ? { reservation_id: reservationId } : {}),
+          actual_usd: opts.actualUsd,
+          release: Boolean(opts.release),
+          model: opts.model,
+          vendor: opts.vendor,
+          input_tokens: opts.inputTokens,
+          output_tokens: opts.outputTokens,
+        },
+        { headers: { Authorization: `Bearer ${apiKey}` } },
+      ),
     );
   } catch {
     // settle is best-effort
