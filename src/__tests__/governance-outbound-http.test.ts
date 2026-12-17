@@ -7,6 +7,7 @@ import {
   guardFetch,
   outboundHttpEnabled,
   patchOutboundFetch,
+  REPLAY_LIMIT_BYTES,
   setOutboundHttpChecks,
   sanitizeDestination,
   shouldCheckOutbound,
@@ -147,6 +148,28 @@ describe('outbound HTTP policy checks', () => {
     await governed(() => guardFetch(fn)(PROD));
     expect(seen).toEqual([]);
     expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('follows redirects from an exempt first hop and checks every later hop', async () => {
+    const seen = checks({ deny: 'prod.example.com' });
+    const traccia = 'https://app.traccia.ai/go';
+    const { fn, sent } = fakeFetch({ [traccia]: { status: 302, location: PROD } });
+    await governed(async () => {
+      await expect(guardFetch(fn)(traccia)).rejects.toBeInstanceOf(AgentBlockedError);
+    });
+    // Traccia itself is not checked; the redirect target is, and is never sent.
+    expect(seen).toEqual([['GET', PROD]]);
+    expect(sent.map((s) => s.url)).toEqual([traccia]);
+    expect(sent[0].init?.redirect).toBe('manual');
+  });
+
+  it('keeps the dispatcher (proxy, custom TLS) on the first request and on every redirect', async () => {
+    checks();
+    const dispatcher = { dispatch: jest.fn() };
+    const { fn, sent } = fakeFetch({ 'https://safe.example.com/a': { status: 307, location: 'https://other.example.com/b' } });
+    await governed(() => guardFetch(fn)('https://safe.example.com/a', { method: 'POST', body: 'x', dispatcher }));
+    expect(sent.map((s) => s.url)).toEqual(['https://safe.example.com/a', 'https://other.example.com/b']);
+    expect(sent.map((s) => s.init?.dispatcher)).toEqual([dispatcher, dispatcher]);
   });
 
   it('stops after too many redirects', async () => {
@@ -342,6 +365,8 @@ describeNative('native header semantics and request_fingerprint', () => {
       .createHmac('sha256', 'test-key')
       .update(`${method}\n${url}\n${body === null ? 'none' : crypto.createHash('sha256').update(body).digest('hex')}`)
       .digest('hex');
+  const rawFingerprint = (method: string, url: string, bodyHash: string) =>
+    crypto.createHmac('sha256', 'test-key').update(`${method}\n${url}\n${bodyHash}`).digest('hex');
 
   function inputs() {
     const seen: Record<string, string>[] = [];
@@ -418,7 +443,7 @@ describeNative('native header semantics and request_fingerprint', () => {
     ]);
   });
 
-  it('fingerprints a streamed body from its buffered bytes', async () => {
+  it('checks a streamed body before reading it: its first hop is unhashed, a resent copy is hashed', async () => {
     const seen = inputs();
     const stream = new g.ReadableStream({
       start(controller: any) {
@@ -426,16 +451,93 @@ describeNative('native header semantics and request_fingerprint', () => {
         controller.close();
       },
     });
-    await governed(() => guardFetch(nativeFetch)(`${env.a}/final`, { method: 'PUT', body: stream, duplex: 'half' }));
-    expect(seen[0].request_fingerprint).toBe(fingerprint('PUT', `${env.a}/final`, 'chunk'));
-    expect(env.seen[0].body).toBe('chunk');
+    await governed(() => guardFetch(nativeFetch)(`${env.a}/redirect/307/same`, { method: 'PUT', body: stream, duplex: 'half' }));
+    expect(seen.map((s) => s.request_fingerprint)).toEqual([
+      rawFingerprint('PUT', `${env.a}/redirect/307/same`, 'unhashed'),
+      fingerprint('PUT', `${env.a}/final`, 'chunk'),
+    ]);
+    expect(env.seen.map((s) => s.body)).toEqual(['chunk', 'chunk']);
   });
 
-  it('with redirect manual, hashes a Request body without consuming it', async () => {
+  it('with redirect manual, checks a Request body as unhashed without reading or consuming it', async () => {
     const seen = inputs();
     const request = new g.Request(`${env.a}/final`, { method: 'POST', body: 'payload', redirect: 'manual' });
     await governed(() => guardFetch(nativeFetch)(request));
-    expect(seen[0].request_fingerprint).toBe(fingerprint('POST', `${env.a}/final`, 'payload'));
+    expect(seen[0].request_fingerprint).toBe(rawFingerprint('POST', `${env.a}/final`, 'unhashed'));
     expect(env.seen[0].body).toBe('payload');
+  });
+
+  it('denies before reading a stream body, even from a producer that never sends', async () => {
+    jest.spyOn(pep, 'checkPolicy').mockRejectedValue(new AgentBlockedError('denied by Environment Boundary'));
+    let pulls = 0;
+    const stalled = new g.ReadableStream({ pull: () => { pulls += 1; return new Promise(() => undefined); } }, { highWaterMark: 0 });
+    const outcome = governed(() => guardFetch(nativeFetch)(`${env.a}/final`, { method: 'PUT', body: stalled, duplex: 'half' }));
+    const timeout = new Promise((resolve) => setTimeout(() => resolve('still reading the body'), 1000).unref());
+    expect(await Promise.race([outcome.catch((e: unknown) => e), timeout])).toBeInstanceOf(AgentBlockedError);
+    expect(pulls).toBe(0);
+    expect(env.seen).toEqual([]);
+  });
+
+  it('keeps at most 1 MiB of a streamed body and fails closed on a redirect that needs more', async () => {
+    const seen = inputs();
+    const big = new Uint8Array(REPLAY_LIMIT_BYTES / 2 + 1).fill(97);
+    const stream = new g.ReadableStream({
+      start(controller: any) {
+        controller.enqueue(big);
+        controller.enqueue(big);
+        controller.close();
+      },
+    });
+    const outcome = governed(() => guardFetch(nativeFetch)(`${env.a}/redirect/307/other`, { method: 'PUT', body: stream, duplex: 'half' }));
+    await expect(outcome).rejects.toThrow(/cannot be resent on a 307 redirect/);
+    // The first hop got the whole body; the redirect target is neither checked nor sent.
+    expect(env.seen.map((s) => [s.path, s.body.length])).toEqual([['/redirect/307/other', big.length * 2]]);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('aborting stops a streamed upload and cancels its source', async () => {
+    inputs();
+    let cancelled = false;
+    const source = new g.ReadableStream(
+      {
+        start(controller: any) {
+          controller.enqueue(new TextEncoder().encode('first,'));
+        },
+        cancel: () => {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const controller = new AbortController();
+    const outcome = governed(() =>
+      guardFetch(nativeFetch)(`${env.a}/final`, { method: 'PUT', body: source, duplex: 'half', signal: controller.signal }),
+    );
+    setTimeout(() => controller.abort(), 100);
+    await expect(outcome).rejects.toMatchObject({ name: 'AbortError' });
+    for (let waited = 0; !cancelled && waited < 2000; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(cancelled).toBe(true);
+  });
+
+  it('sends the first request and every redirect through the caller dispatcher', async () => {
+    inputs();
+    await nativeFetch(`${env.a}/final`); // the global dispatcher exists after a first fetch
+    // Jest runs tests in another global than fetch's: reach fetch's own through its Function.
+    const fetchRealm = (nativeFetch.constructor as FunctionConstructor)('return globalThis')();
+    const globalDispatcher = fetchRealm[Symbol.for('undici.globalDispatcher.1')];
+    // Node 18 under jest does not expose it to the test; the fake-fetch dispatcher test covers it there.
+    if (!globalDispatcher) return;
+    const dispatched: string[] = [];
+    const dispatcher = Object.create(globalDispatcher, {
+      dispatch: {
+        value: (opts: { origin: unknown; path: string }, handler: unknown) => {
+          dispatched.push(`${String(opts.origin)}${opts.path}`);
+          return globalDispatcher.dispatch(opts, handler);
+        },
+      },
+    });
+    env.seen.length = 0;
+    await governed(() => guardFetch(nativeFetch)(`${env.a}/redirect/307/other`, { dispatcher }));
+    expect(dispatched).toEqual([`${env.a}/redirect/307/other`, `${env.b}/final`]);
   });
 });

@@ -11,17 +11,27 @@
  *
  * Every redirect hop is checked: a request that follows redirects is sent with
  * `redirect: 'manual'`, and each Location is checked before it is requested.
- * A request with `redirect: 'manual'` or `'error'` is checked once, as the caller
- * handles redirects. Requests to Traccia itself are never checked. A deny throws
+ * Requests to Traccia itself are exempt per hop: a redirect from Traccia to another
+ * host is still followed here and checked. A request with `redirect: 'manual'` or
+ * `'error'` is checked once, as the caller handles redirects. A deny throws
  * AgentBlockedError and a held approval ApprovalPending before anything is sent.
  *
  * Redirects follow the fetch spec: the effective request (a Request's method,
- * headers, body, credentials, signal and other options, with init on top) is
- * carried to every hop. 307/308 resend the method and body (a stream body is
- * buffered once so it can be resent); 303, and 301/302 after a POST, continue as
- * GET without a body or body headers; Authorization, Cookie and
+ * headers, body, credentials, signal and other options, with init on top, and init
+ * options a Request does not keep, such as Node's `dispatcher`) is carried to every
+ * hop. 307/308 resend the method and body; 303, and 301/302 after a POST, continue
+ * as GET without a body or body headers; Authorization, Cookie and
  * Proxy-Authorization are dropped when the origin changes. The final response
  * reports the final URL and `redirected: true`, as a native fetch would.
+ *
+ * A body is never read before the check. A body already in memory (string, bytes,
+ * URLSearchParams, Blob, FormData) is hashed and resent from memory. A stream body,
+ * and a Request's body (always a stream), is checked as `unhashed`, then read only
+ * as fetch sends it. A copy of at most REPLAY_LIMIT_BYTES is kept to resend it on a
+ * 307/308; a larger body, or one the server answered before it was fully sent, fails
+ * closed on such a redirect (TypeError, nothing sent to the new destination), as
+ * native fetch fails for any stream. Aborting the signal stops the upload and
+ * cancels the caller's stream.
  *
  * The effective request is built as fetch builds it, with `new Request(input, init)`:
  * headers in init replace a Request's headers instead of adding to them.
@@ -30,8 +40,8 @@
  * names, passwords, query strings and fragments never leave the process. With it
  * goes `request_fingerprint`: an HMAC-SHA256, keyed with the SDK's API key, of the
  * method, the full URL (query kept, user info and fragment removed) and a SHA-256
- * of the body (`none` without one, `unhashed` when it cannot be read without being
- * consumed). It is opaque to Traccia and binds an approval to the exact request.
+ * of the body (`none` without one, `unhashed` for a stream, which is not read before
+ * the check). It is opaque to Traccia and binds an approval to the exact request.
  */
 
 import { createHash, createHmac } from 'crypto';
@@ -40,6 +50,8 @@ import { pepEnabled } from '../config/runtime-config';
 import { checkPolicy } from './pep';
 
 const MAX_REDIRECTS = 20;
+/** A streamed body keeps a copy of at most this many bytes, to resend it on a 307 or 308. */
+export const REPLAY_LIMIT_BYTES = 1024 * 1024;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const STATE_KEY = Symbol.for('traccia.outboundHttp');
 
@@ -200,79 +212,185 @@ function isStream(body: any): boolean {
   );
 }
 
-/** A body that can be sent more than once: a stream is read into memory once. */
-async function replayableBody(body: any): Promise<any> {
-  if (!isStream(body)) return body;
-  const ResponseCtor = (globalThis as any).Response;
-  if (typeof body.getReader === 'function' && typeof ResponseCtor === 'function') {
-    return new Uint8Array(await new ResponseCtor(body).arrayBuffer());
-  }
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of body) {
-    chunks.push(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk));
-  }
-  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
+/** A body already in memory that fetch can send again as it is, and bodyDigest() can hash. */
+function digestible(body: any): boolean {
+  return (
+    typeof body === 'string' ||
+    body instanceof ArrayBuffer ||
+    ArrayBuffer.isView(body) ||
+    (typeof URLSearchParams === 'function' && body instanceof URLSearchParams)
+  );
+}
+
+// init options fetch reads that a Request does not keep, such as Node's `dispatcher` (proxies,
+// custom TLS): carried from init to every hop as they are.
+const INIT_HANDLED = new Set(['method', 'headers', 'body', 'redirect', 'duplex', ...REQUEST_OPTIONS]);
+
+function extraInitOptions(init: AnyInit): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (!init) return out;
+  for (const [key, value] of Object.entries(init)) {
+    if (!INIT_HANDLED.has(key) && value !== undefined) out[key] = value;
   }
   return out;
 }
 
-/** init with a stream body read into memory, so it can be resent (and hashed). */
-async function replayableInit(init: AnyInit): Promise<AnyInit> {
-  if (!init || !('body' in init) || !isStream(init.body)) return init;
-  return { ...init, body: await replayableBody(init.body) };
+/**
+ * One request as it is resent at every hop: its options (method, headers, signal, dispatcher
+ * and the rest), and either a body in memory or a stream that has not been read yet.
+ */
+interface Prepared {
+  options: Record<string, any>;
+  body?: any;
+  stream?: any;
 }
 
 /**
- * What fetch(input, init) sends, as one RequestInit that can be resent at every hop. Built
- * with `new Request(input, init)`, as fetch builds it: init's headers replace a Request's.
+ * What fetch(input, init) sends. Built with `new Request(input, init)`, as fetch builds it:
+ * init's headers replace a Request's. A stream body, and a Request's body (always a stream),
+ * are not read here: the destination is checked first.
  */
-async function effectiveRequest(input: any, init: AnyInit, method: string): Promise<Record<string, any>> {
+async function effectiveRequest(input: any, init: AnyInit, method: string): Promise<Prepared> {
   const RequestCtor = (globalThis as any).Request;
+  let built: any;
   if (typeof RequestCtor === 'function') {
-    let built: any;
     try {
       built = new RequestCtor(input, init);
     } catch {
       built = undefined; // a used Request or an exotic input: read it by hand below
     }
-    if (built) {
-      const out: Record<string, any> = { method, headers: mergedHeaders(built.headers) };
-      for (const key of REQUEST_OPTIONS) {
-        const value = built[key];
-        if (value !== undefined && value !== REQUEST_DEFAULTS[key]) out[key] = value;
-      }
-      if (built.body != null && method !== 'GET' && method !== 'HEAD') {
-        out.body = new Uint8Array(await built.arrayBuffer());
-      }
-      return out;
-    }
   }
-  return effectiveRequestByHand(input, init, method);
+  if (!built) return effectiveRequestByHand(input, init, method);
+  const options: Record<string, any> = { ...extraInitOptions(init), method, headers: mergedHeaders(built.headers) };
+  for (const key of REQUEST_OPTIONS) {
+    const value = built[key];
+    if (value !== undefined && value !== REQUEST_DEFAULTS[key]) options[key] = value;
+  }
+  const prepared: Prepared = { options };
+  if (built.body == null || method === 'GET' || method === 'HEAD') return prepared;
+  const source = init && 'body' in init ? init.body : undefined;
+  if (source != null && digestible(source)) prepared.body = source;
+  // Blob or FormData: already in memory, serialized once to match the content-type it set.
+  else if (source != null && !isStream(source)) prepared.body = new Uint8Array(await built.arrayBuffer());
+  else prepared.stream = built.body;
+  return prepared;
 }
 
-async function effectiveRequestByHand(input: any, init: AnyInit, method: string): Promise<Record<string, any>> {
+function effectiveRequestByHand(input: any, init: AnyInit, method: string): Prepared {
   const request = isRequest(input) ? input : undefined;
-  const options: Record<string, any> = {};
+  const options: Record<string, any> = extraInitOptions(init);
   for (const key of REQUEST_OPTIONS) {
     if (init && key in init) options[key] = init[key];
     else if (request && request[key] !== undefined && request[key] !== REQUEST_DEFAULTS[key]) options[key] = request[key];
   }
   // A Request always has a signal: it is carried, so aborting the original aborts every hop.
-  let body: any;
-  if (init && 'body' in init) body = init.body;
-  else if (request && request.body != null && method !== 'GET' && method !== 'HEAD') {
-    body = new Uint8Array(await request.clone().arrayBuffer());
-  }
-  body = await replayableBody(body);
   // As new Request(input, init): headers in init replace the Request's, they are not merged.
   const headers = init && init.headers !== undefined ? mergedHeaders(init.headers) : mergedHeaders(request?.headers);
-  const out: Record<string, any> = { ...options, method, headers };
-  if (body !== undefined && body !== null) out.body = body;
+  const prepared: Prepared = { options: { ...options, method, headers } };
+  if (method === 'GET' || method === 'HEAD') return prepared;
+  if (init && 'body' in init) {
+    if (isStream(init.body)) prepared.stream = init.body;
+    else if (init.body != null) prepared.body = init.body;
+  } else if (request && request.body != null) {
+    prepared.stream = request.body;
+  }
+  return prepared;
+}
+
+function toBytes(chunk: any): Uint8Array {
+  if (typeof chunk === 'string') return new TextEncoder().encode(chunk);
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  return new Uint8Array(chunk);
+}
+
+function concat(chunks: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
   return out;
+}
+
+/** What a streamed body sent so far: a copy of its bytes while they fit in REPLAY_LIMIT_BYTES. */
+interface Recorder {
+  chunks: Uint8Array[];
+  size: number;
+  complete: boolean;
+  overflow: boolean;
+  cancel(reason?: unknown): Promise<void>;
+}
+
+/**
+ * The stream as it is sent, read only as fetch pulls it. A copy is kept while the bytes sent
+ * fit in REPLAY_LIMIT_BYTES, so a 307/308 can resend it; past that the copy is dropped.
+ * Cancelling the sent body (fetch does on abort) cancels the source.
+ */
+function recordingBody(source: any): { body: any; recorder: Recorder } {
+  const reader = typeof source.getReader === 'function' ? source.getReader() : undefined;
+  const iterator = reader ? undefined : source[Symbol.asyncIterator]();
+  const next = (): Promise<{ value?: any; done?: boolean }> => (reader ? reader.read() : iterator.next());
+  const recorder: Recorder = {
+    chunks: [],
+    size: 0,
+    complete: false,
+    overflow: false,
+    cancel: async (reason?: unknown) => {
+      try {
+        if (reader) await reader.cancel(reason);
+        else await iterator.return?.();
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+  const take = (value: any): Uint8Array => {
+    const bytes = toBytes(value);
+    if (!recorder.overflow) {
+      recorder.size += bytes.byteLength;
+      if (recorder.size > REPLAY_LIMIT_BYTES) {
+        recorder.overflow = true;
+        recorder.chunks = [];
+      } else {
+        recorder.chunks.push(bytes.slice());
+      }
+    }
+    return bytes;
+  };
+  const ReadableStreamCtor = (globalThis as any).ReadableStream;
+  if (typeof ReadableStreamCtor === 'function') {
+    const body = new ReadableStreamCtor({
+      async pull(controller: any): Promise<void> {
+        const { value, done } = await next();
+        if (done) {
+          recorder.complete = true;
+          controller.close();
+        } else {
+          controller.enqueue(take(value));
+        }
+      },
+      cancel: (reason: unknown) => recorder.cancel(reason),
+    });
+    return { body, recorder };
+  }
+  async function* chunks(): AsyncGenerator<Uint8Array> {
+    for (;;) {
+      const { value, done } = await next();
+      if (done) {
+        recorder.complete = true;
+        return;
+      }
+      yield take(value);
+    }
+  }
+  return { body: chunks(), recorder };
+}
+
+function throwIfAborted(signal: any): void {
+  if (!signal?.aborted) return;
+  if (typeof signal.throwIfAborted === 'function') signal.throwIfAborted();
+  throw signal.reason ?? new Error('This operation was aborted');
 }
 
 function markRedirected(response: any, url: string): any {
@@ -285,36 +403,55 @@ function markRedirected(response: any, url: string): any {
   return response;
 }
 
-/** The body hash of a request sent as it is (no redirect handling), without consuming it. */
-async function bodyHashOf(input: any, init: AnyInit, method: string): Promise<string> {
+/** The body hash of a request sent as it is (no redirect handling). Nothing is read. */
+function bodyHashOf(input: any, init: AnyInit, method: string): string {
   if (method === 'GET' || method === 'HEAD') return NO_BODY;
   if (init && 'body' in init) return isStream(init.body) ? UNHASHED : bodyDigest(init.body);
   if (!isRequest(input) || input.body == null) return NO_BODY;
-  try {
-    return bodyDigest(new Uint8Array(await input.clone().arrayBuffer()));
-  } catch {
-    return UNHASHED;
-  }
+  return UNHASHED; // a Request's body is a stream: it is not read before the check
 }
 
 /** fetch with a policy check before each hop. */
 export function guardFetch(originalFetch: any) {
   return async function checkedFetch(input: any, init?: AnyInit): Promise<any> {
     const first = describe(input, init);
-    if (!shouldCheckOutbound(first.url)) {
+    // Off, outside govern(), or not a network URL: no hop can need a check.
+    if (!outboundHttpEnabled() || !pepEnabled() || !hostOf(first.url)) {
       return originalFetch(input, init);
     }
     const redirect = init?.redirect ?? (input && typeof input === 'object' ? input.redirect : undefined) ?? 'follow';
     let method = first.method.toUpperCase();
     if (redirect !== 'follow') {
-      await checkOutboundRequest(method, first.url, await bodyHashOf(input, init, method));
+      if (shouldCheckOutbound(first.url)) await checkOutboundRequest(method, first.url, bodyHashOf(input, init, method));
       return originalFetch(input, init);
     }
+    // Redirects are followed here even when the first hop is exempt (Traccia itself), so every
+    // later destination still gets its own check.
     let url = first.url;
-    let request = await effectiveRequest(input, await replayableInit(init), method);
-    await checkOutboundRequest(method, url, bodyDigest(request.body));
+    const prepared = await effectiveRequest(input, init, method);
+    let request = prepared.options;
+    let body = prepared.body;
+    let stream = prepared.stream;
+    let recorder: Recorder | undefined;
     for (let hop = 0; ; hop += 1) {
-      const response = await originalFetch(url, { ...request, redirect: 'manual' });
+      throwIfAborted(request.signal);
+      if (shouldCheckOutbound(url)) await checkOutboundRequest(method, url, stream ? UNHASHED : bodyDigest(body));
+      const sent: Record<string, any> = { ...request, redirect: 'manual' };
+      if (stream) {
+        ({ body: sent.body, recorder } = recordingBody(stream));
+        sent.duplex = 'half';
+        stream = undefined;
+      } else if (body !== undefined) {
+        sent.body = body;
+      }
+      let response: any;
+      try {
+        response = await originalFetch(url, sent);
+      } catch (error) {
+        // Aborted or failed: stop reading the caller's stream (fetch does not always cancel it).
+        if (recorder && !recorder.complete) await recorder.cancel(error);
+        throw error;
+      }
       const location = response?.headers?.get?.('location');
       if (!REDIRECT_STATUSES.has(response?.status) || !location) {
         return hop > 0 ? markRedirected(response, url) : response;
@@ -324,24 +461,34 @@ export function guardFetch(originalFetch: any) {
       }
       const target = new URL(String(location), url).toString();
       const status = response.status as number;
+      try { await response.body?.cancel?.(); } catch { /* already consumed */ }
       // 303 (except HEAD), and 301/302 after a POST, continue as GET without a body (fetch spec).
       const toGet = (status === 303 && method !== 'HEAD') || ((status === 301 || status === 302) && method === 'POST');
-      if (toGet) method = 'GET';
-      await checkOutboundRequest(method, target, toGet ? NO_BODY : bodyDigest(request.body));
-      try { await response.body?.cancel?.(); } catch { /* already consumed */ }
       let headers: Record<string, string> = request.headers;
-      const next: Record<string, any> = { ...request, method };
       if (toGet) {
-        delete next.body;
+        method = 'GET';
+        body = undefined;
         headers = withoutHeaders(headers, BODY_HEADERS);
+        if (recorder && !recorder.complete) await recorder.cancel();
+        recorder = undefined;
+      } else if (recorder) {
+        // The body is resent: a streamed body only from a complete copy. Fail closed otherwise,
+        // before the next destination is checked or sent anything (native fetch never resends a stream).
+        if (!recorder.complete || recorder.overflow) {
+          await recorder.cancel();
+          throw new TypeError(
+            `fetch failed: a streamed request body over ${REPLAY_LIMIT_BYTES} bytes, or not fully sent, cannot be resent on a ${status} redirect`,
+          );
+        }
+        body = concat(recorder.chunks);
+        recorder = undefined;
       }
       if (new URL(target).origin !== new URL(url).origin) {
         // Never forward credentials to another origin.
         headers = withoutHeaders(headers, CREDENTIAL_HEADERS);
       }
-      next.headers = headers;
+      request = { ...request, method, headers };
       url = target;
-      request = next;
     }
   };
 }
