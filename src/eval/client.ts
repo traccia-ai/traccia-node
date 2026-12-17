@@ -3,6 +3,7 @@
  */
 
 import axios from 'axios';
+import { asSdkTraffic } from '../context/sdk-traffic';
 import { resolveCredentials } from '../prompts/client';
 import { EvaluateError } from './errors';
 
@@ -24,17 +25,19 @@ async function request(
     promptApiBase: opts?.promptApiBase,
   });
   try {
-    const resp = await axios.request<ApiRecord>({
-      method,
-      url: `${baseUrl}${path}`,
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      data: opts?.body,
-      timeout: opts?.timeout ?? 60000,
-      validateStatus: () => true,
-    });
+    const resp = await asSdkTraffic(() =>
+      axios.request<ApiRecord>({
+        method,
+        url: `${baseUrl}${path}`,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        data: opts?.body,
+        timeout: opts?.timeout ?? 60000,
+        validateStatus: () => true,
+      }),
+    );
     if (resp.status >= 400) {
       const detail = resp.data?.detail ?? resp.statusText;
       throw new EvaluateError(`Eval runtime ${resp.status}: ${JSON.stringify(detail)}`);

@@ -2,6 +2,7 @@ import * as http from 'http';
 import { AgentBlockedError, ApprovalPending } from '../governance/policy';
 import { runIdentity } from '../config/runtime-config';
 import * as pep from '../governance/pep';
+import { asSdkTraffic } from '../context/sdk-traffic';
 import {
   _unpatchOutboundFetchForTests,
   guardFetch,
@@ -74,10 +75,64 @@ describe('outbound HTTP policy checks', () => {
     await governed(async () => expect(shouldCheckOutbound(PROD)).toBe(true));
   });
 
-  it('never checks Traccia itself', async () => {
+  it('skips only SDK traffic, not the Traccia hostname', async () => {
     await governed(async () => {
-      expect(shouldCheckOutbound('https://app.traccia.ai/api/v1/policy/check')).toBe(false);
+      // The agent's own calls to the Traccia host are checked: same origin, another port, another path.
+      expect(shouldCheckOutbound('https://app.traccia.ai/api/v1/policy/check')).toBe(true);
+      expect(shouldCheckOutbound('https://app.traccia.ai:8443/admin')).toBe(true);
+      expect(shouldCheckOutbound('https://app.traccia.ai/other-service')).toBe(true);
+      // The SDK's own requests are not.
+      await asSdkTraffic(async () => expect(shouldCheckOutbound('https://app.traccia.ai/api/v1/policy/check')).toBe(false));
     });
+  });
+
+  it('checks user fetches to the Traccia host on the same origin and on another port', async () => {
+    const seen = checks({ deny: ':8443' });
+    const { fn, sent } = fakeFetch({});
+    await governed(async () => {
+      await guardFetch(fn)('https://app.traccia.ai/api/v1/prompts');
+      await expect(guardFetch(fn)('https://app.traccia.ai:8443/admin')).rejects.toBeInstanceOf(AgentBlockedError);
+    });
+    expect(seen).toEqual([
+      ['GET', 'https://app.traccia.ai/api/v1/prompts'],
+      ['GET', 'https://app.traccia.ai:8443/admin'],
+    ]);
+    expect(sent.map((s) => s.url)).toEqual(['https://app.traccia.ai/api/v1/prompts']);
+  });
+
+  it('passes SDK traffic through unchecked and untouched', async () => {
+    const seen = checks({ deny: 'traccia.ai' });
+    const { fn, sent } = fakeFetch({});
+    const init = { method: 'POST', body: 'x' };
+    await governed(() => asSdkTraffic(() => guardFetch(fn)('https://app.traccia.ai/api/v1/policy/check', init)));
+    expect(seen).toEqual([]);
+    expect(sent).toEqual([{ url: 'https://app.traccia.ai/api/v1/policy/check', init }]);
+  });
+
+  it('a policy check sent through the patched fetch is not checked again (no recursion)', async () => {
+    _unpatchOutboundFetchForTests(); // beforeEach patched the real fetch: patch the fake one instead
+    const underlying = fakeFetch({});
+    const originalFetch = globalThis.fetch;
+    (globalThis as any).fetch = underlying.fn;
+    const posts: string[] = [];
+    pep._setPepHttpClientForTests({
+      post: async (url: string, data: unknown) => {
+        posts.push(url);
+        // As if axios used the fetch adapter: the check goes through the patched global fetch.
+        await globalThis.fetch(url, { method: 'POST', body: JSON.stringify(data) });
+        return { status: 200, data: { effect: 'allow', would_have: false } };
+      },
+    } as any);
+    try {
+      setOutboundHttpChecks(true);
+      await governed(() => globalThis.fetch('https://app.traccia.ai:8443/admin'));
+    } finally {
+      _unpatchOutboundFetchForTests();
+      (globalThis as any).fetch = originalFetch;
+      pep._resetPepStateForTests();
+    }
+    expect(posts).toEqual(['https://app.traccia.ai/api/v1/policy/check']);
+    expect(underlying.sent.map((s) => s.url)).toEqual(['https://app.traccia.ai/api/v1/policy/check', 'https://app.traccia.ai:8443/admin']);
   });
 
   it('denies before sending', async () => {
@@ -150,15 +205,15 @@ describe('outbound HTTP policy checks', () => {
     expect(fn).toHaveBeenCalledTimes(2);
   });
 
-  it('follows redirects from an exempt first hop and checks every later hop', async () => {
+  it('checks every hop of a user fetch that starts at the Traccia host', async () => {
     const seen = checks({ deny: 'prod.example.com' });
     const traccia = 'https://app.traccia.ai/go';
     const { fn, sent } = fakeFetch({ [traccia]: { status: 302, location: PROD } });
     await governed(async () => {
       await expect(guardFetch(fn)(traccia)).rejects.toBeInstanceOf(AgentBlockedError);
     });
-    // Traccia itself is not checked; the redirect target is, and is never sent.
-    expect(seen).toEqual([['GET', PROD]]);
+    // The Traccia hop is checked like any other; the denied redirect target is never sent.
+    expect(seen).toEqual([['GET', traccia], ['GET', PROD]]);
     expect(sent.map((s) => s.url)).toEqual([traccia]);
     expect(sent[0].init?.redirect).toBe('manual');
   });
@@ -443,7 +498,7 @@ describeNative('native header semantics and request_fingerprint', () => {
     ]);
   });
 
-  it('checks a streamed body before reading it: its first hop is unhashed, a resent copy is hashed', async () => {
+  it('checks a streamed body before reading it: its first hop gets a one-time fingerprint, a resent copy a hashed one', async () => {
     const seen = inputs();
     const stream = new g.ReadableStream({
       start(controller: any) {
@@ -452,19 +507,49 @@ describeNative('native header semantics and request_fingerprint', () => {
       },
     });
     await governed(() => guardFetch(nativeFetch)(`${env.a}/redirect/307/same`, { method: 'PUT', body: stream, duplex: 'half' }));
-    expect(seen.map((s) => s.request_fingerprint)).toEqual([
-      rawFingerprint('PUT', `${env.a}/redirect/307/same`, 'unhashed'),
-      fingerprint('PUT', `${env.a}/final`, 'chunk'),
-    ]);
+    const [first, replay] = seen.map((s) => s.request_fingerprint);
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+    expect(first).not.toBe(rawFingerprint('PUT', `${env.a}/redirect/307/same`, 'unhashed'));
+    // The 307 hop is resent from the bounded copy: known bytes, deterministic fingerprint.
+    expect(replay).toBe(fingerprint('PUT', `${env.a}/final`, 'chunk'));
     expect(env.seen.map((s) => s.body)).toEqual(['chunk', 'chunk']);
   });
 
-  it('with redirect manual, checks a Request body as unhashed without reading or consuming it', async () => {
+  it('two stream-body calls to the same URL never share a fingerprint; buffered bodies do', async () => {
+    const seen = inputs();
+    const url = `${env.a}/final?id=1`;
+    const stream = () =>
+      new g.ReadableStream({
+        start(controller: any) {
+          controller.enqueue(new TextEncoder().encode('same'));
+          controller.close();
+        },
+      });
+    const send = (init: Record<string, unknown>) => governed(() => guardFetch(nativeFetch)(url, init));
+    await send({ method: 'POST', body: stream(), duplex: 'half' });
+    await send({ method: 'POST', body: stream(), duplex: 'half' });
+    await send({ method: 'POST', body: new g.Request(url, { method: 'POST', body: 'same' }).body, duplex: 'half' });
+    await send({ method: 'POST', body: 'same' });
+    await send({ method: 'POST', body: new TextEncoder().encode('same') });
+    await send({ method: 'POST', body: new g.Blob(['same']) });
+    await send({ method: 'POST', body: 'same', redirect: 'manual' });
+    await send({ method: 'POST', body: new g.Blob(['same']), redirect: 'manual' });
+    const prints = seen.map((s) => s.request_fingerprint);
+    expect(new Set(prints.slice(0, 3)).size).toBe(3);
+    expect(prints.slice(0, 3)).not.toContain(prints[3]);
+    expect(new Set(prints.slice(3))).toEqual(new Set([fingerprint('POST', url, 'same')]));
+  });
+
+  it('with redirect manual, checks a Request body without reading or consuming it, never with a reusable fingerprint', async () => {
     const seen = inputs();
     const request = new g.Request(`${env.a}/final`, { method: 'POST', body: 'payload', redirect: 'manual' });
+    const again = request.clone();
     await governed(() => guardFetch(nativeFetch)(request));
-    expect(seen[0].request_fingerprint).toBe(rawFingerprint('POST', `${env.a}/final`, 'unhashed'));
-    expect(env.seen[0].body).toBe('payload');
+    await governed(() => guardFetch(nativeFetch)(again));
+    // Not read, so not bound: every check gets a fresh fingerprint, never a reusable one.
+    expect(seen[0].request_fingerprint).not.toBe(rawFingerprint('POST', `${env.a}/final`, 'unhashed'));
+    expect(seen[0].request_fingerprint).not.toBe(seen[1].request_fingerprint);
+    expect(env.seen.map((s) => s.body)).toEqual(['payload', 'payload']);
   });
 
   it('denies before reading a stream body, even from a producer that never sends', async () => {

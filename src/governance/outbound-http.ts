@@ -11,10 +11,15 @@
  *
  * Every redirect hop is checked: a request that follows redirects is sent with
  * `redirect: 'manual'`, and each Location is checked before it is requested.
- * Requests to Traccia itself are exempt per hop: a redirect from Traccia to another
- * host is still followed here and checked. A request with `redirect: 'manual'` or
- * `'error'` is checked once, as the caller handles redirects. A deny throws
- * AgentBlockedError and a held approval ApprovalPending before anything is sent.
+ * A request with `redirect: 'manual'` or `'error'` is checked once, as the caller
+ * handles redirects. A deny throws AgentBlockedError and a held approval
+ * ApprovalPending before anything is sent.
+ *
+ * Only the SDK's own traffic is exempt (policy checks, settles, prompt and eval
+ * runtime calls, OTLP export), marked with asSdkTraffic() while it is sent. The
+ * exemption is not by hostname: an agent's own call to the Traccia host, on any
+ * port or path, is checked like any other. The mark also keeps a policy check
+ * from checking itself.
  *
  * Redirects follow the fetch spec: the effective request (a Request's method,
  * headers, body, credentials, signal and other options, with init on top, and init
@@ -40,13 +45,24 @@
  * names, passwords, query strings and fragments never leave the process. With it
  * goes `request_fingerprint`: an HMAC-SHA256, keyed with the SDK's API key, of the
  * method, the full URL (query kept, user info and fragment removed) and a SHA-256
- * of the body (`none` without one, `unhashed` for a stream, which is not read before
- * the check). It is opaque to Traccia and binds an approval to the exact request.
+ * of the body (`none` without one). It is opaque to Traccia and binds an approval
+ * to the exact request.
+ *
+ * A stream body is not read before the check, so its bytes cannot be bound. Its
+ * fingerprint mixes in a fresh random nonce (`unhashed:<16 random bytes hex>`), so
+ * it never matches another request: an approval for a streamed body is never
+ * reused, and a retry needs a new approval (fail closed). The check still gets the
+ * destination and method. To retry an approved call, send the body as a string,
+ * bytes, Blob or URLSearchParams, not a stream. FormData is hashed too, but each
+ * FormData gets its own random multipart boundary, so build the retry from the same
+ * serialized bytes. A 307/308 hop resent from the bounded copy has known bytes and
+ * gets the usual, deterministic fingerprint.
  */
 
-import { createHash, createHmac } from 'crypto';
+import { createHash, createHmac, randomBytes } from 'crypto';
 import { resolveClientCredentials } from '../config/client-config';
 import { pepEnabled } from '../config/runtime-config';
+import { isSdkTraffic } from '../context/sdk-traffic';
 import { checkPolicy } from './pep';
 
 const MAX_REDIRECTS = 20;
@@ -86,12 +102,10 @@ function hostOf(url: string): string | undefined {
   }
 }
 
+/** Whether fetch(url) is checked now: checks on, inside govern(), and not the SDK's own traffic. */
 export function shouldCheckOutbound(url: string): boolean {
-  if (!outboundHttpEnabled() || !pepEnabled()) return false;
-  const host = hostOf(url);
-  if (!host) return false;
-  const { endpoint } = resolveClientCredentials();
-  return !(endpoint && hostOf(endpoint) === host);
+  if (!outboundHttpEnabled() || !pepEnabled() || isSdkTraffic()) return false;
+  return hostOf(url) !== undefined;
 }
 
 /** scheme://host[:port]/path of a URL: no user info, query or fragment. */
@@ -133,10 +147,15 @@ function urlWithoutFragment(url: string): string {
   }
 }
 
-/** Opaque identity of one request, keyed with the API key. Undefined without a key. */
+/**
+ * Opaque identity of one request, keyed with the API key. Undefined without a key.
+ * An `unhashed` body gets a fresh nonce: its fingerprint never matches another request,
+ * so an approval for it cannot be reused.
+ */
 export function requestFingerprint(method: string, url: string, bodyHash: string, apiKey: string | undefined): string | undefined {
   if (!apiKey) return undefined;
-  const message = [(method || 'GET').toUpperCase(), urlWithoutFragment(url), bodyHash].join('\n');
+  const bodyPart = bodyHash === UNHASHED ? `${UNHASHED}:${randomBytes(16).toString('hex')}` : bodyHash;
+  const message = [(method || 'GET').toUpperCase(), urlWithoutFragment(url), bodyPart].join('\n');
   return createHmac('sha256', apiKey).update(message, 'utf8').digest('hex');
 }
 
@@ -403,9 +422,16 @@ function markRedirected(response: any, url: string): any {
   return response;
 }
 
-/** The body hash of a request sent as it is (no redirect handling). Nothing is read. */
-function bodyHashOf(input: any, init: AnyInit, method: string): string {
+/**
+ * The body hash of a request sent as it is (no redirect handling). Nothing is consumed: a
+ * Blob is read but stays usable; a stream or a Request's body is not read.
+ */
+async function bodyHashOf(input: any, init: AnyInit, method: string): Promise<string> {
   if (method === 'GET' || method === 'HEAD') return NO_BODY;
+  const BlobCtor = (globalThis as any).Blob;
+  if (init && typeof BlobCtor === 'function' && init.body instanceof BlobCtor) {
+    return bodyDigest(new Uint8Array(await init.body.arrayBuffer()));
+  }
   if (init && 'body' in init) return isStream(init.body) ? UNHASHED : bodyDigest(init.body);
   if (!isRequest(input) || input.body == null) return NO_BODY;
   return UNHASHED; // a Request's body is a stream: it is not read before the check
@@ -415,18 +441,16 @@ function bodyHashOf(input: any, init: AnyInit, method: string): string {
 export function guardFetch(originalFetch: any) {
   return async function checkedFetch(input: any, init?: AnyInit): Promise<any> {
     const first = describe(input, init);
-    // Off, outside govern(), or not a network URL: no hop can need a check.
-    if (!outboundHttpEnabled() || !pepEnabled() || !hostOf(first.url)) {
+    // Off, outside govern(), the SDK's own traffic, or not a network URL: no hop can need a check.
+    if (!outboundHttpEnabled() || !pepEnabled() || isSdkTraffic() || !hostOf(first.url)) {
       return originalFetch(input, init);
     }
     const redirect = init?.redirect ?? (input && typeof input === 'object' ? input.redirect : undefined) ?? 'follow';
     let method = first.method.toUpperCase();
     if (redirect !== 'follow') {
-      if (shouldCheckOutbound(first.url)) await checkOutboundRequest(method, first.url, bodyHashOf(input, init, method));
+      await checkOutboundRequest(method, first.url, await bodyHashOf(input, init, method));
       return originalFetch(input, init);
     }
-    // Redirects are followed here even when the first hop is exempt (Traccia itself), so every
-    // later destination still gets its own check.
     let url = first.url;
     const prepared = await effectiveRequest(input, init, method);
     let request = prepared.options;
@@ -435,7 +459,7 @@ export function guardFetch(originalFetch: any) {
     let recorder: Recorder | undefined;
     for (let hop = 0; ; hop += 1) {
       throwIfAborted(request.signal);
-      if (shouldCheckOutbound(url)) await checkOutboundRequest(method, url, stream ? UNHASHED : bodyDigest(body));
+      await checkOutboundRequest(method, url, stream ? UNHASHED : bodyDigest(body));
       const sent: Record<string, any> = { ...request, redirect: 'manual' };
       if (stream) {
         ({ body: sent.body, recorder } = recordingBody(stream));

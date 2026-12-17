@@ -6,6 +6,7 @@ import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import { resolveClientCredentials } from '../config/client-config';
 import { getAgentId, getConfig, pepEnabled } from '../config/runtime-config';
 import { getCurrentSpan } from '../context/context';
+import { asSdkTraffic } from '../context/sdk-traffic';
 import {
   lastReads,
   MAX_READS_PER_SCOPE,
@@ -364,9 +365,11 @@ export async function checkPolicy(input: {
   const startedAt = failMode.now();
   let response: AxiosResponse<unknown>;
   try {
-    response = await httpClient.post(`${base}${CHECK_PATH}`, payload, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
+    response = await asSdkTraffic(() =>
+      httpClient.post(`${base}${CHECK_PATH}`, payload, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      }),
+    );
   } catch (error) {
     const status = axios.isAxiosError(error) ? error.response?.status : undefined;
     if (status !== undefined && failMode.REJECT_STATUSES.includes(status)) {
@@ -472,21 +475,23 @@ export async function settlePolicy(
   const span = getCurrentSpan();
   try {
     const base = deriveBaseUrl(endpoint);
-    await httpClient.post(
-      `${base}${SETTLE_PATH}`,
-      {
-        agent_id: agentId,
-        trace_id: asOtelHex(span?.context?.traceId, 32),
-        reserved_usd: reserved,
-        ...(reservationId ? { reservation_id: reservationId } : {}),
-        actual_usd: opts.actualUsd,
-        release: Boolean(opts.release),
-        model: opts.model,
-        vendor: opts.vendor,
-        input_tokens: opts.inputTokens,
-        output_tokens: opts.outputTokens,
-      },
-      { headers: { Authorization: `Bearer ${apiKey}` } },
+    await asSdkTraffic(() =>
+      httpClient.post(
+        `${base}${SETTLE_PATH}`,
+        {
+          agent_id: agentId,
+          trace_id: asOtelHex(span?.context?.traceId, 32),
+          reserved_usd: reserved,
+          ...(reservationId ? { reservation_id: reservationId } : {}),
+          actual_usd: opts.actualUsd,
+          release: Boolean(opts.release),
+          model: opts.model,
+          vendor: opts.vendor,
+          input_tokens: opts.inputTokens,
+          output_tokens: opts.outputTokens,
+        },
+        { headers: { Authorization: `Bearer ${apiKey}` } },
+      ),
     );
   } catch {
     // settle is best-effort
