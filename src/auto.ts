@@ -58,6 +58,15 @@ export interface TracciaRuntime {
   stopping?: Promise<void>;
   /** Each provider's shutdown, so stopTracing() and the signal hook shut it down once. */
   providerShutdowns?: WeakMap<TracerProvider, Promise<void>>;
+  /** Exit and signal hooks are installed (once per process, across bundles). */
+  exitHooksInstalled?: boolean;
+  /** Each provider's exporter and exit flush time limit, used when the process exits. */
+  exitExports?: WeakMap<TracerProvider, { exporter: ISpanExporter; timeoutMs: number }>;
+  /**
+   * Signals a one-shot (process.once) app handler took: it is gone, but its shutdown may still
+   * be running, so the signal stays the app's until that shutdown ends with stopTracing().
+   */
+  oneShotSignals?: Set<NodeJS.Signals>;
 }
 
 /** One process shares this object across the CLI bundle and the public SDK. */
@@ -112,6 +121,12 @@ function applyGovernanceConfig(config: SDKConfig): void {
 }
 
 export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
+  // A stopTracing() still running would otherwise leave started=true and hand back the
+  // provider it is shutting down.
+  const stopping = runtimeState().stopping;
+  if (stopping != null) {
+    await stopping.catch(() => undefined);
+  }
   if (runtimeState().started) {
     // Tracing stays as it is, but policy checks start afresh (TRC-342): no
     // remembered fail mode, and this call's policyFailMode applies.
@@ -334,7 +349,10 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
   });
 
   provider.addSpanProcessor(processor);
-  registerShutdown(provider, processor);
+  const state = runtimeState();
+  state.exitExports ??= new WeakMap();
+  state.exitExports.set(provider, { exporter, timeoutMs: exitFlushTimeout(config.exitFlushTimeoutMs) });
+  installExitHooks();
 
   if (loadedConfig.instrumentation.enable_patching !== false) {
     try {
@@ -400,12 +418,16 @@ async function stop(state: TracciaRuntime, timeoutMs: number): Promise<void> {
     // governance settles reach the server first.
     await settleOpenCalls(timeoutMs).catch(() => undefined);
     await shutdownProvider(provider);
+    // Tracing is stopped even if a provider was swapped in meanwhile (setTracerProvider()), so
+    // the next init() starts afresh; that provider itself stays in place.
+    state.started = false;
     if (state.provider === provider) {
-      state.started = false;
       state.provider = null;
       state.costProvider = null;
     }
   } finally {
+    // The shutdown a one-shot signal handler started has ended: the next signal terminates.
+    state.oneShotSignals?.clear();
     // Only now: the settles above read the init() credentials. (A settle that starts later,
     // after a policy check that outlived the time limit, uses the credentials of its check.)
     clearClientConfig();
@@ -429,56 +451,190 @@ function shutdownProvider(provider: TracerProvider): Promise<void> {
 }
 
 /**
- * Register shutdown hooks.
+ * Install the process hooks that flush spans when the app did not call stopTracing():
+ * - beforeExit: the event loop ran out of work (a script or job finishing normally). The batch
+ *   timer is unref'ed, so without this the queued spans are dropped. beforeExit fires again
+ *   once the export's I/O finishes; by then the provider is gone, so the hook does nothing.
+ *   The exporter is told to end its exports (retries included) within exitFlushTimeoutMs, so
+ *   an unreachable endpoint cannot hold the process open; the process is never exited by the
+ *   SDK, so the app's own beforeExit work finishes too. A custom exporter without
+ *   setExportDeadline() is waited for on its own timeouts.
+ * - SIGINT/SIGTERM: flush (up to the same deadline), then terminate (see terminateAfterSignal).
+ * Each hook acts on the provider current at that moment, not the one from the first init().
+ * Not covered: process.exit() and frozen serverless runtimes, which skip beforeExit; those
+ * apps must await stopTracing() themselves.
  */
-function registerShutdown(provider: TracerProvider, _processor: BatchSpanProcessor): void {
-  if (_registeredShutdown) {
+function installExitHooks(): void {
+  const state = runtimeState();
+  if (state.exitHooksInstalled) {
     return;
   }
+  state.exitHooksInstalled = true;
 
-  let signalled: Promise<void> | undefined;
-  const drainAndShutdown = async (): Promise<void> => {
+  // The provider the beforeExit hook last flushed: a failed shutdown leaves it in place, and
+  // beforeExit fires again once that shutdown's I/O ends, so without this it would retry in a loop.
+  let exitFlushed: TracerProvider | undefined;
+  const onBeforeExit = (): void => {
+    const provider = runtimeState().provider;
+    if (!provider || provider === exitFlushed) {
+      return;
+    }
+    exitFlushed = provider;
+    // The exporter itself stops by the deadline, rather than the SDK calling process.exit():
+    // that would also cut off the app's own beforeExit work (closing a pool, say), which
+    // instead runs to completion, and the process then exits naturally with its exitCode.
+    setExitDeadline(provider);
+    void stopTracing().catch(() => undefined);
+  };
+  process.on('beforeExit', onBeforeExit);
+
+  // For a signal the app owns: the app keeps running (often draining its own work, which can
+  // still make spans), so calls in flight are let finish and what is queued is exported, but
+  // the exporter stays open: the app's own stopTracing() shuts it down.
+  const drainAndFlush = async (): Promise<void> => {
     const state = runtimeState();
     try {
       if (state.stopping !== undefined) {
-        // A stopTracing() in progress settles the calls and shuts the provider down.
         await state.stopping;
         return;
       }
-      // The provider in use now (stopTracing() and a later init() replace the first one), read
-      // before the wait below.
-      const current = state.provider ?? provider;
-      // This listener replaces Node's default exit, so the app keeps running (often draining
-      // its own work): let calls in flight finish rather than stop them, within the time limit.
+      const current = state.provider;
+      if (!current) {
+        return;
+      }
       await drainOpenCalls();
-      await shutdownProvider(current);
+      await current.forceFlush();
     } catch {
       // Silently fail
     }
   };
-  // SIGTERM then SIGINT (or a repeated signal) share one shutdown.
-  const shutdown = (): Promise<void> => {
-    if (signalled === undefined) {
-      signalled = drainAndShutdown().finally(() => {
-        signalled = undefined;
-      });
-    }
-    return signalled;
-  };
 
+  // The flush the first signal started; later signals (a second Ctrl+C, SIGTERM then SIGINT)
+  // share it rather than start another.
+  let signalled: Promise<void> | undefined;
+  const onSignal = (signal: NodeJS.Signals): Promise<void> => {
+    // Decide now whether the app owns termination of this delivery. A process.once() handler
+    // removes itself as this signal is delivered, so checking after the flush would find it
+    // gone. The SDK's listener is prepended, so it runs before the app's and still sees them.
+    const appListeners = process.rawListeners(signal).filter((l) => l !== onSignal);
+    const oneShot = runtimeState().oneShotSignals ?? new Set<NodeJS.Signals>();
+    // Only one-shot handlers: none is left for the next delivery, though the shutdown it starts
+    // may still be running then (see TracciaRuntime.oneShotSignals).
+    if (appListeners.length > 0 && appListeners.every((l) => 'listener' in l)) {
+      oneShot.add(signal);
+      runtimeState().oneShotSignals = oneShot;
+    }
+    // Ownership is per delivery: once the app removes a handler of its own, the next signal
+    // terminates again, as it would without the SDK.
+    const appHandles = appListeners.length > 0 || oneShot.has(signal);
+    if (signalled !== undefined) {
+      // A second signal while the flush still runs (a slow or hung exporter): stop waiting,
+      // unless the app owns the signal and decides itself.
+      terminateAfterSignal(signal, onSignal, appHandles);
+      return signalled;
+    }
+    let flush: Promise<void>;
+    let timer: NodeJS.Timeout | undefined;
+    if (appHandles) {
+      // The app keeps running, so its calls in flight are let finish (drainOpenCalls() has its
+      // own time limit) and the SDK does not hurry it.
+      flush = drainAndFlush();
+    } else {
+      // The SDK terminates the process afterwards, so stop tracing outright and bound the wait:
+      // a hung export must not keep a signalled process alive. The timer stays referenced so
+      // it fires even with no other work (a custom exporter may not honour the deadline).
+      const provider = runtimeState().provider;
+      const timeoutMs = provider ? setExitDeadline(provider) : 0;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      });
+      flush = Promise.race<void>([stopTracing().catch(() => undefined), deadline]);
+    }
+    const current: Promise<void> = flush.then(() => {
+      clearTimeout(timer);
+      if (signalled === current) {
+        signalled = undefined;
+      }
+      terminateAfterSignal(signal, onSignal, appHandles);
+    });
+    signalled = current;
+    return current;
+  };
+  // Prepended so the SDK sees the app's handlers (including one-shot ones) before they run.
   // eslint-disable-next-line @typescript-eslint/no-misused-promises
-  process.on('SIGTERM', shutdown);
+  process.prependListener('SIGINT', onSignal);
   // eslint-disable-next-line @typescript-eslint/no-misused-promises
-  process.on('SIGINT', shutdown);
-  _registeredShutdown = true;
+  process.prependListener('SIGTERM', onSignal);
+}
+
+/**
+ * Default for SDKConfig.exitFlushTimeoutMs: how long exporting may take when the process ends
+ * without stopTracing(). A reachable collector takes well under a second; an unreachable one
+ * would otherwise hold the process for the exporter's own timeouts (10 s or more).
+ */
+const EXIT_FLUSH_TIMEOUT_MS = 5000;
+
+/** `configured` if it is a usable time limit (a finite number >= 0), else the default. */
+function exitFlushTimeout(configured: unknown): number {
+  return typeof configured === 'number' && Number.isFinite(configured) && configured >= 0
+    ? configured
+    : EXIT_FLUSH_TIMEOUT_MS;
+}
+
+/**
+ * Tell `provider`'s exporter to end its exports by its exit time limit from now; returns that
+ * limit (ms). Bounds the SDK's own exporters without exiting the process.
+ */
+function setExitDeadline(provider: TracerProvider): number {
+  const exit = runtimeState().exitExports?.get(provider);
+  const timeoutMs = exit?.timeoutMs ?? EXIT_FLUSH_TIMEOUT_MS;
+  try {
+    exit?.exporter.setExportDeadline?.(Date.now() + timeoutMs);
+  } catch {
+    // A custom exporter's hook failing must not stop the flush.
+  }
+  return timeoutMs;
+}
+
+/**
+ * Called once a SIGINT/SIGTERM-triggered flush has finished. `listener` is the SDK's own
+ * handler for that signal. Registering any listener replaces Node's default action for a
+ * signal (terminate), so unless something restores it the process keeps running.
+ *
+ * If the app had its own handler for the signal when it arrived (a server draining connections,
+ * the CLI's eval interrupt, including a one-shot process.once() handler), it owns termination
+ * of that delivery (and, for a one-shot handler, of later ones until its shutdown has called
+ * stopTracing()), and the SDK leaves it alone. Otherwise the
+ * SDK removes its listener and re-raises the signal, so Node's default applies and the process dies *by the
+ * signal* (what shells, systemd and Kubernetes expect), not with an invented exit code.
+ */
+function terminateAfterSignal(
+  signal: NodeJS.Signals,
+  listener: (signal: NodeJS.Signals) => unknown,
+  appHandles: boolean,
+): void {
+  // Also check now, for a handler the app added while the SDK was flushing.
+  if (appHandles || hasAppSignalListener(signal, listener)) {
+    return;
+  }
+  process.removeListener(signal, listener);
+  process.kill(process.pid, signal);
+}
+
+/** Whether anything besides the SDK's own `listener` is listening for `signal`. */
+function hasAppSignalListener(signal: NodeJS.Signals, listener: (signal: NodeJS.Signals) => unknown): boolean {
+  return hasAppListener(signal, listener);
+}
+
+/** Whether anything besides the SDK's own `listener` is listening for `event`. */
+function hasAppListener(event: NodeJS.Signals | 'beforeExit', listener: (...args: never[]) => unknown): boolean {
+  return process.listeners(event as NodeJS.Signals).some((l) => l !== listener);
 }
 
 /**
  * Alias for backwards compatibility.
  */
 export const startTracing = init;
-
-let _registeredShutdown = false;
 
 /**
  * Composite exporter combining multiple exporters.
@@ -498,6 +654,10 @@ class CompositeExporter implements ISpanExporter {
 
   public async shutdown(): Promise<void> {
     await Promise.all(this.exporters.map((e) => e.shutdown()));
+  }
+
+  public setExportDeadline(deadline: number): void {
+    this.exporters.forEach((e) => e.setExportDeadline?.(deadline));
   }
 }
 export { getTracerProvider as initSDK };

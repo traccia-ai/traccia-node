@@ -100,6 +100,13 @@ export interface ISpanProcessor {
 export interface ISpanExporter {
   export(spans: ISpan[]): Promise<boolean> | boolean;
   shutdown(): Promise<void> | void;
+  /**
+   * Optional. Called when the process is exiting without stopTracing(): finish or give up
+   * every export (and its retries) by `deadline` (epoch ms), releasing its sockets and timers,
+   * so a stuck export cannot hold the process open. The SDK's own exporters implement it; a
+   * custom exporter without it is waited for on its own timeouts.
+   */
+  setExportDeadline?(deadline: number): void;
 }
 
 /**
@@ -134,6 +141,12 @@ export interface SDKConfig {
   enableFileExporter?: boolean;
   fileExporterPath?: string;
   resetTraceFile?: boolean;
+  /**
+   * How long exporting may take when the process ends without stopTracing() (natural exit, or
+   * a SIGINT/SIGTERM the app does not handle), in ms. Default 5000. The app's own exit work is
+   * never cut short by it.
+   */
+  exitFlushTimeoutMs?: number;
   useOtlp?: boolean;
   enableTokenCounting?: boolean;
   enableCostTracking?: boolean;
