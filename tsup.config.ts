@@ -7,6 +7,9 @@ const shared = {
   // ESM needs __dirname shimmed to locate data/pricing_snapshot.json.
   shims: true,
   minify: false,
+  // Modules the integrations require() lazily are bundled as `exports.X = class extends …`, which
+  // leaves classes nameless (constructor.name ''); keep the source names.
+  keepNames: true,
 };
 
 // The source loads dependencies and optional provider SDKs with require(), which esbuild's ESM
