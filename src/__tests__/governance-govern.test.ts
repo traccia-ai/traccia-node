@@ -123,7 +123,7 @@ describe('govern', () => {
 
             await wrapped();
 
-            expect(mockCheckAgentStatus).toHaveBeenCalledWith('explicit-agent', { policyFailMode: undefined });
+            expect(mockCheckAgentStatus).toHaveBeenCalledWith('explicit-agent', { policyFailMode: undefined }, true);
         });
 
         it('inherits agentId from init when govern() has no agentId', async () => {
@@ -133,9 +133,9 @@ describe('govern', () => {
 
             await wrapped();
 
-            expect(mockCheckAgentStatus).toHaveBeenCalledWith('from-init', { policyFailMode: 'closed' });
+            expect(mockCheckAgentStatus).toHaveBeenCalledWith('from-init', { policyFailMode: 'closed' }, true);
             expect(mockRunIdentity).toHaveBeenCalledWith(
-                { pepEnabled: true, pepFailMode: 'closed' },
+                { pepEnabled: true, pepFailMode: 'closed', idempotencyTools: new Map() },
                 expect.any(Function),
             );
         });
@@ -147,7 +147,7 @@ describe('govern', () => {
 
             await wrapped();
 
-            expect(mockCheckAgentStatus).toHaveBeenCalledWith('env-agent', { policyFailMode: undefined });
+            expect(mockCheckAgentStatus).toHaveBeenCalledWith('env-agent', { policyFailMode: undefined }, true);
         });
 
         it('is a configuration error when init, govern, and env are empty (TRC-342)', async () => {
@@ -170,7 +170,7 @@ describe('govern', () => {
 
             await wrapped();
 
-            expect(mockCheckAgentStatus).toHaveBeenCalledWith('agent-1', { policyFailMode: 'closed' });
+            expect(mockCheckAgentStatus).toHaveBeenCalledWith('agent-1', { policyFailMode: 'closed' }, true);
             expect(emit).toHaveBeenCalledWith(expect.stringContaining('failOpen'), 'DeprecationWarning');
             emit.mockRestore();
         });
@@ -198,7 +198,7 @@ describe('govern', () => {
             await wrapped();
 
             expect(mockRunIdentity).toHaveBeenCalledWith(
-                { pepEnabled: true, pepFailMode: undefined, agentId: 'agent-1', agentName: 'my-agent' },
+                { pepEnabled: true, pepFailMode: undefined, agentId: 'agent-1', agentName: 'my-agent', idempotencyTools: new Map() },
                 expect.any(Function),
             );
         });
