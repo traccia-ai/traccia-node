@@ -11,6 +11,7 @@ import { getResolver, setResolver, peekResolver, restoreResolver, CostResolver }
 import { TracerProvider } from '../tracer/provider';
 import { AgentEnrichmentProcessor } from '../processor/agent-enricher';
 import { ISpanExporter, ISpanProcessor, SDKConfig } from '../types';
+import { snapshotOutboundHttpChecks } from '../governance/outbound-http';
 
 jest.mock('../config/config', () => ({
   loadConfig: jest.fn(),
@@ -538,6 +539,14 @@ describe('TRC-297 init lifecycle', () => {
       expect(govConfig.policyFailMode).toBe('open');
       expect(getPromptApiBase()).toBe('https://ok.example/prompts');
       expect(snapshotPromptsConfig().cacheTtlS).toBe(20);
+    });
+
+    it("does not leave the failed attempt's checkOutboundHttp on", async () => {
+      const before = snapshotOutboundHttpChecks();
+      mockLoadPricing.mockRejectedValueOnce(new Error('boom'));
+      await expect(init(cfg({ ...custom, checkOutboundHttp: true }))).rejects.toThrow('boom');
+
+      expect(snapshotOutboundHttpChecks()).toBe(before);
     });
 
     it('an invalid policyFailMode (which throws after the endpoints were set) leaves no endpoints behind', async () => {

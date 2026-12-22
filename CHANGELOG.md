@@ -7,6 +7,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- `init({ checkOutboundHttp: true })` (or `TRACCIA_CHECK_OUTBOUND_HTTP=1`) checks every `fetch()` sent inside `govern()` against your policies before it is sent, so an Environment Boundary policy can stop an agent outside production from calling a production URL. Each redirect hop is checked: redirects are followed hop by hop, and credentials are not forwarded to another origin. A request with `redirect: 'manual'` or `'error'` is checked once. A deny throws `AgentBlockedError` and a held approval `ApprovalPending` before anything is sent. The SDK's own requests to Traccia (policy checks, settle, OTLP export, prompt and eval runtime) are not checked; your code's requests are, even to the Traccia host. Off by default
+
+### Fixed
+- With no API key, `init()` no longer sends spans to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header (also with `useOtlp: false`), so prompt and completion text left the machine and the export failed. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
+
+## [0.1.23] - 2026-12-18
+
+### Added
+- Idempotent tools: `govern({ asType: 'tool', idempotent: true })` gives each call a stable key built from the agent, the tool name and its arguments (narrow it with `keyFields`, `keyTypes` and `keyExtra`; share it across agents with `idempotencyScope: 'workspace'`). With an Idempotency Required policy in Block, a repeat of a finished call throws `IdempotencyRepeatError` (`alreadyDone` is true), a repeat while the first call is still running waits up to `inFlightWaitMs` and is then denied as in flight, and a repeat after a failure that may have happened is held until someone clears it in Traccia. The idempotency options are taken by `govern({ asType: 'tool', ... })` only; `observe()` throws `TypeError` on them
+- `idempotencyKey()` returns the running call's key. Pass it downstream (for example as a payment provider's `Idempotency-Key`) so a duplicate is dropped there too. An approval webhook carries the same key as `idempotency_key`
+- Throw `DefiniteFailure` from a tool, or return `true` from `releaseOn`, when a call surely did not happen, so a retry runs at once. `releaseUnconfirmed: true` lets any retry run with the same key
+- Inside a `govern()` run, a tool the dashboard's Idempotency Required policy lists is idempotent with the dashboard's settings (key fields, scope, key types, retry after an unclear failure), which win over the tool's own; code-only options (`keyExtra`, `releaseOn`, `unconfirmedOn`, `inFlightWaitMs`) are kept. A dashboard key field missing from a call makes it unkeyable (logged once per tool). The status request sends `X-Traccia-Caps: idempotency_tools`
+- A tool marked idempotent in code says so in its check (`in_code`) and span (`tool.idempotent_in_code`), so a policy with no tool list keeps judging it
+
+### Changed
+- A `govern({ asType: 'tool' })` tool called inside a `govern()` run joins it (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agentId`, `policyFailMode` or `failOpen`
+- `checkAgentStatus()` called by your code no longer changes the dashboard settings of the run it is called in
+
+### Fixed
+- `observe({ skipArgs })` now keeps the named arguments out of the `function.args` span attribute; it was ignored, so tokens and PII were recorded. A name matches a parameter name read from the function's source (a listed `...rest` drops all it collects) or a top-level key of a plain-object argument. Destructured parameters, nested keys and minified names are not matched
+
+## [0.1.22] - 2026-11-28
+
+### Added
 - Groq (`groq-sdk`) chat completions are traced. `init()` patches `client.chat.completions.create` for regular and streaming calls; `wrapGroqChatCompletionsCreate()` wraps a client by hand when auto-patching is off. `create()` keeps `.withResponse()` and `.asResponse()`
 - A streamed Groq call's span stays open until the stream is read to the end (recording the full completion and token usage), stopped early (recording the text so far), aborted, or garbage collected. An abort is marked `aborted` and ends the span right away; like an error, it releases the governance reservation if nothing was received yet, and is otherwise charged an estimate of what was received. An abort or error mid-stream keeps the text received so far. Settlement runs as the agent that made the call
 - A Groq stream dropped without being finished (garbage collected) has its request aborted, so Groq stops generating it, and is charged its reservation unless Groq reported usage. A loop stopped with `break` still settles an estimate of what was streamed
@@ -36,6 +60,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The npm package no longer includes the test files
 
 ### Fixed
+- OpenAI Responses spans record the response text as `llm.completion` and a `llm.finish_reason` (TRC-282). The text was read from the wrong level and type of `output`, so a real response (a `message` item holding `output_text` parts) recorded no completion. `llm.completion` now matches the SDK's `response.output_text`, or the refusal text when the model only refused, for streamed and non-streamed calls. `llm.finish_reason` uses the Chat Completions values: `stop`, `tool_calls` when the response ends with a function or custom tool call, `length` when `max_output_tokens` cut it off, and `content_filter`, which now reaches the provider content-filter guardrail finding as it does for Chat. Failed, cancelled and in-progress responses get no finish reason; `llm.response.status` still records them
+- Anthropic spans record the response text as `llm.completion`, the attribute the trace view reads (TRC-282). Before, it was only in `llm.response`, so Anthropic spans showed no output. All text blocks are joined (an answer with citations arrives as several), matching what a stream records. `llm.response` is still set, as a deprecated alias of `llm.completion`; Anthropic's finish reason stays in `llm.stop_reason`
 - The `traccia.toml` that `traccia init` writes no longer says a root trace is auto-started on init: the Node SDK never does that, each top-level call is its own trace, and `runWithAutoTrace()` groups calls. `auto_start_trace` (read only by the Python SDK) now defaults to `false` there, matching the Python SDK
 - The ES module builds load: `import { init } from "@traccia/sdk/auto"` (and `"@traccia/sdk"`) in an app with `"type": "module"` threw `Dynamic require of "@opentelemetry/resources" is not supported` on import, so only `require()` worked. The ES module bundles now get a real `require` (from `createRequire(import.meta.url)`), so the dependencies and optional provider SDKs the source loads with `require()` resolve as in the CommonJS build
 - A policy `clamp_max_tokens` now sets the token cap the provider API takes: `max_output_tokens` for OpenAI Responses and in Gemini's `generation_config`, `max_completion_tokens` or `max_tokens` (whichever the request used) for OpenAI Chat, `max_tokens` for Anthropic. It used to always add `max_tokens`, which Responses and Gemini reject and which left an existing cap untouched. The policy check also sees that cap. Chat requests without a cap get `max_completion_tokens`, since OpenAI reasoning models reject `max_tokens`

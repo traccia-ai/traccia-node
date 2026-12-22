@@ -4,6 +4,7 @@
 
 import { TracerProvider } from './tracer/provider';
 import { trace } from '@opentelemetry/api';
+import { ensureOtelContextManager } from './context/context';
 import { BatchSpanProcessor } from './processor/batch-processor';
 import { Sampler } from './processor/sampler';
 import { TokenCountingProcessor } from './processor/token-counter';
@@ -38,6 +39,13 @@ import {
 import { CostResolver, peekResolver, restoreResolver, setResolver } from './processor/cost-resolver';
 import { SDKConfig, ISpanExporter, ISpanProcessor, ITracer } from './types';
 import { configureGovernance, restoreGovernanceConfig, snapshotGovernanceConfig } from './governance/config';
+import {
+  outboundHttpEnabled,
+  patchOutboundFetch,
+  restoreOutboundHttpChecks,
+  setOutboundHttpChecks,
+  snapshotOutboundHttpChecks,
+} from './governance/outbound-http';
 import { drainOpenCalls, settleOpenCalls, SHUTDOWN_SETTLE_TIMEOUT_MS } from './governance/pep';
 import { configurePrompts, restorePromptsConfig, snapshotPromptsConfig } from './prompts';
 import { patchGemini } from './instrumentation/gemini';
@@ -113,6 +121,12 @@ function applyGovernanceConfig(config: SDKConfig): void {
     statusCacheTtlSeconds: config.statusCacheTtlSeconds,
     policyFailMode: config.policyFailMode,
   });
+  // TRC-307: check outbound HTTP under govern() (Environment Boundary).
+  if (config.checkOutboundHttp !== undefined) {
+    setOutboundHttpChecks(config.checkOutboundHttp);
+  } else if (outboundHttpEnabled()) {
+    patchOutboundFetch();
+  }
 }
 
 /**
@@ -180,6 +194,7 @@ async function setUp(config: SDKConfig): Promise<TracerProvider> {
   // attempt's endpoints would otherwise outlive it and apply to a retry with defaults.
   const previousGovernance = snapshotGovernanceConfig();
   const previousPrompts = snapshotPromptsConfig();
+  const previousOutboundHttp = snapshotOutboundHttpChecks();
   const added: ISpanProcessor[] = [];
   const addProcessor = (processor: ISpanProcessor): void => {
     provider.addSpanProcessor(processor);
@@ -206,6 +221,7 @@ async function setUp(config: SDKConfig): Promise<TracerProvider> {
     restoreResolver(previousResolver);
     restoreGovernanceConfig(previousGovernance);
     restorePromptsConfig(previousPrompts);
+    restoreOutboundHttpChecks(previousOutboundHttp);
     throw error;
   }
 }
@@ -217,6 +233,7 @@ async function configureProvider(
 ): Promise<TracerProvider> {
   const basicProvider = provider.getOtelTracerProvider();
   trace.setGlobalTracerProvider(basicProvider);
+  ensureOtelContextManager();
 
   // Load environment
   if (config.loadEnv !== false) {
@@ -323,10 +340,20 @@ async function configureProvider(
   provider.setSampler(sampler);
 
   // Create exporter
+  const exporters: ISpanExporter[] = [];
   let exporter: ISpanExporter;
 
   if (config.exporter) {
     exporter = config.exporter;
+  } else if (!apiKey && isTracciaEndpoint(endpoint)) {
+    // With no API key, nothing is sent to Traccia: the request could not be
+    // authenticated, and the spans carry prompt and completion text. A custom
+    // endpoint (a local collector, Jaeger) still gets spans without a key.
+    console.warn(
+      'Traccia: no API key set, so traces stay on this machine and are not sent to Traccia. ' +
+        'Set TRACCIA_API_KEY (or init({ apiKey })) to send them.',
+    );
+    exporter = NO_EXPORT;
   } else if (useOtlp !== false) {
     exporter = new OtlpExporter({
       endpoint,
@@ -341,16 +368,24 @@ async function configureProvider(
     });
   }
 
+  if (exporter !== NO_EXPORT) {
+    exporters.push(exporter);
+  }
+
   if (config.enableConsoleExporter || loadedConfig.exporters.enable_console) {
-    const consoleExporter = new ConsoleExporter();
-    exporter = new CompositeExporter([exporter, consoleExporter]);
+    exporters.push(new ConsoleExporter());
   }
 
   if (config.enableFileExporter || loadedConfig.exporters.enable_file) {
     const filePath = config.fileExporterPath || loadedConfig.exporters.file_exporter_path || 'traces.jsonl';
     const resetOnStart = config.resetTraceFile || loadedConfig.exporters.reset_trace_file || false;
-    const fileExporter = new FileExporter({ filePath, resetOnStart });
-    exporter = new CompositeExporter([exporter, fileExporter]);
+    exporters.push(new FileExporter({ filePath, resetOnStart }));
+  }
+
+  if (exporters.length === 1) {
+    exporter = exporters[0];
+  } else if (exporters.length > 1) {
+    exporter = new CompositeExporter(exporters);
   }
 
   // Add processors
@@ -579,6 +614,24 @@ function registerShutdown(provider: TracerProvider, _processor: BatchSpanProcess
 export const startTracing = init;
 
 let _registeredShutdown = false;
+
+/** True for the Traccia default endpoint or any other Traccia-hosted one. */
+export function isTracciaEndpoint(url: string | undefined): boolean {
+  if (!url) return true;
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return host === 'traccia.ai' || host.endsWith('.traccia.ai');
+}
+
+/** Exports nothing: used when no exporter is configured. */
+const NO_EXPORT: ISpanExporter = {
+  export: () => true,
+  shutdown: () => undefined,
+};
 
 /**
  * Composite exporter combining multiple exporters.

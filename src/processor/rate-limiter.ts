@@ -45,12 +45,15 @@ export class RateLimiter {
     private blockedSpans: number = 0;
 
     constructor(options: RateLimiterOptions = {}) {
-        this.maxSpansPerSecond = options.maxSpansPerSecond;
+        const rate = options.maxSpansPerSecond;
+        this.maxSpansPerSecond = rate;
         this.maxBlockMs = options.maxBlockMs ?? 100;
-        this.enabled = this.maxSpansPerSecond !== undefined && this.maxSpansPerSecond > 0;
+        this.enabled = rate !== undefined && rate > 0;
 
-        this.tokens = this.maxSpansPerSecond || 0;
-        this.maxTokens = this.maxSpansPerSecond || 0;
+        // Keep bucket capacity >= 1.0 when enabled so positive fractional rates can admit spans.
+        const capacity = rate !== undefined && rate > 0 ? Math.max(1.0, rate) : 0;
+        this.tokens = capacity;
+        this.maxTokens = capacity;
         this.lastRefillTime = Date.now();
     }
 

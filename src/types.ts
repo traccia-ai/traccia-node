@@ -1,3 +1,5 @@
+import type { Span as OTelSpan } from '@opentelemetry/api';
+
 /**
  * Core types and interfaces for the tracing SDK.
  */
@@ -50,6 +52,10 @@ export interface ISpan {
   end(): void;
   recordException(error: Error, attributes?: Record<string, unknown>): void;
   isRecording(): boolean;
+  otelSpan?: OTelSpan;
+  isRemoteParent?: boolean;
+  isLocalRoot?: boolean;
+  localRootSpanId?: string;
 }
 
 /**
@@ -62,6 +68,7 @@ export interface ITracer {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): ISpan;
 
@@ -71,6 +78,8 @@ export interface ITracer {
     options?: {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
+      parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): Promise<T> | T;
 }
@@ -163,6 +172,13 @@ export interface SDKConfig {
    * key, a block, a deny or a configuration error.
    */
   policyFailMode?: 'open' | 'closed';
+  /**
+   * Check every fetch() an agent sends inside govern(), and each redirect hop,
+   * against your policies before it is sent, so an Environment Boundary policy can
+   * stop an agent outside production from calling a production URL. Default off;
+   * also TRACCIA_CHECK_OUTBOUND_HTTP=1.
+   */
+  checkOutboundHttp?: boolean;
   /** Client cache TTL for loadPrompt in seconds (default 60). */
   promptCacheTtlS?: number;
   /**

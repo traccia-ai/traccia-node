@@ -1,5 +1,6 @@
 import { ReadableSpan, TimedEvent } from '@opentelemetry/sdk-trace-base';
 import type { Resource as ResourceType } from '@opentelemetry/resources';
+import { asSdkTraffic } from '../context/sdk-traffic';
 // These load with require() on purpose: the ESM build gets a real require (see tsup.config.ts),
 // so both builds share the CommonJS copies of the OpenTelemetry packages.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -93,10 +94,13 @@ export class OtlpExporter implements ISpanExporter {
 
         const readableSpans: ReadableSpan[] = spans.map((span) => this.toReadableSpan(span));
 
+        // SDK traffic: outbound HTTP checks never apply to the export.
         return new Promise((resolve) => {
-            this.exporter.export(readableSpans, (result) => {
-                resolve(Number(result.code) === 0); // ExportResultCode.SUCCESS = 0
-            });
+            asSdkTraffic(() =>
+                this.exporter.export(readableSpans, (result) => {
+                    resolve(Number(result.code) === 0); // ExportResultCode.SUCCESS = 0
+                }),
+            );
         });
     }
 
