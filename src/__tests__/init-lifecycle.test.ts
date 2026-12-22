@@ -488,7 +488,7 @@ describe('TRC-297 init lifecycle', () => {
       expect(processorsOf(pb)).toHaveLength(expectedProcessorCount);
     }, 10000);
   });
-  describe('governance and prompt settings of a failed init() (review)', () => {
+  describe('governance and prompt settings of a failed init()', () => {
     const custom: SDKConfig = {
       statusCheckEndpoint: 'https://failed.example/status',
       postBlockEndpoint: 'https://failed.example/block',
@@ -509,7 +509,7 @@ describe('TRC-297 init lifecycle', () => {
       expect(getPromptApiBase()).toBeUndefined();
       expect(snapshotPromptsConfig().cacheTtlS).toBe(60);
 
-      // The reviewer's case: the retry with defaults must not use the failed endpoint.
+      // A retry with defaults must not use the failed attempt's endpoints.
       await init(cfg());
       expect(govConfig.statusCheckEndpoint).toBeUndefined();
       expect(govConfig.postBlockEndpoint).toBeUndefined();
@@ -557,7 +557,7 @@ describe('TRC-297 init lifecycle', () => {
     });
   });
 
-  describe('stopTracing() whose shutdown throws (review)', () => {
+  describe('stopTracing() whose shutdown throws', () => {
     function failingExporter(error: Error): ISpanExporter & { export: jest.Mock; shutdown: jest.Mock } {
       return {
         export: jest.fn().mockResolvedValue(true),
@@ -602,14 +602,14 @@ describe('TRC-297 init lifecycle', () => {
       expect(isTracingStarted()).toBe(true);
 
       // Spans reach the new exporter: the provider is live, not the shut-down one.
-      fresh.getTracer('review').startSpan('after-failed-stop').end();
+      fresh.getTracer('restarted').startSpan('after-failed-stop').end();
       await fresh.forceFlush();
       const exported = exporter.export.mock.calls.flatMap((c) => c[0] as Array<{ name: string }>);
       expect(exported.map((sp) => sp.name)).toContain('after-failed-stop');
     });
   });
 
-  describe('service role of a failed init() (review)', () => {
+  describe('service role of a failed init()', () => {
     /** The serviceRole each place that can carry it holds now: the OTel provider's resource and the enricher. */
     const roles = (): { resource: unknown; enricher: unknown[] } => {
       const provider = getTracerProvider();
