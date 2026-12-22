@@ -198,6 +198,10 @@ See [all policies](https://traccia.ai/docs/platform/policies/). Each one runs in
 
 If Traccia can't be reached, the check blocks the call by default. You can let calls through instead under **Settings → Policy Enforcement**, or locally with `init({ policyFailMode: 'open' })`. Without an API key or agent ID, `govern()` throws `GovernanceConfigError` instead of running unchecked. See [Governance in the SDK](https://traccia.ai/docs/sdk/governance/).
 
+To also check plain `fetch()` calls your agent makes (not only governed tools), pass `init({ checkOutboundHttp: true })`. Each redirect hop is checked, so an [Environment Boundary](https://traccia.ai/docs/platform/policies/environment-boundary/) policy can stop an agent outside production from reaching a production URL. Only the SDK's own calls to Traccia skip the check. Your agent's calls to the Traccia host are checked like any other.
+
+An approval is bound to the exact request: method, URL and body. A stream body is checked before it is read, so its bytes can't be bound, and an approval for it is never reused. To retry an approved call, send the body as a string, bytes, Blob or URLSearchParams, not a stream. Each FormData gets its own random multipart boundary, so a retry built from a new FormData needs a new approval.
+
 ### Can't add the SDK? Use the Gateway
 
 For an agent you can't change, such as a closed-source tool or an n8n workflow, point its OpenAI, Anthropic or Gemini client at the [Traccia Gateway](https://traccia.ai/docs/platform/gateway/): change the base URL and add two Traccia headers. You keep your own provider key. The Gateway checks each model call, but it can't see tools or the rest of the run:

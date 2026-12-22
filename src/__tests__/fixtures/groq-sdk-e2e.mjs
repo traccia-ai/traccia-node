@@ -11,6 +11,7 @@ process.env.TRACCIA_ENDPOINT = 'http://localhost:9/v1/traces';
 const lib = createRequire(import.meta.url)(libPath);
 
 const posts = [];
+const issuedIds = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Delays for the policy check and the Groq request, set per scenario.
 let checkDelay = 0;
@@ -19,7 +20,12 @@ lib._setPepHttpClientForTests({
   post: async (url, body) => {
     posts.push({ url, body: JSON.parse(JSON.stringify(body)) });
     if (url.endsWith('/check')) await sleep(checkDelay);
-    const data = url.endsWith('/check') ? { effect: 'allow', would_have: false, obligations: { reserved_usd: 0.5 } } : {};
+    // Like the Dashboard, each check that reserves spend returns its own signed reservation id.
+    let data = {};
+    if (url.endsWith('/check')) {
+      issuedIds.push(`rid-${issuedIds.length + 1}`);
+      data = { effect: 'allow', would_have: false, obligations: { reserved_usd: 0.5, reservation_id: issuedIds.at(-1) } };
+    }
     return { status: 200, data };
   },
 });
@@ -126,7 +132,15 @@ async function run(name, fn) {
   results[name] = {
     error,
     checks: posts.filter((p) => p.url.endsWith('/check')).length,
-    settles: posts.filter((p) => p.url.endsWith('/settle')).map((p) => p.body),
+    // Each settle's reservation id, checked separately; the rest of the body is compared as before.
+    settleReservationIds: posts.filter((p) => p.url.endsWith('/settle')).map((p) => p.body.reservation_id),
+    issuedReservationIds: [...issuedIds],
+    settles: posts
+      .filter((p) => p.url.endsWith('/settle'))
+      .map(({ body }) => {
+        const { reservation_id: _id, ...rest } = body;
+        return rest;
+      }),
     spans: spans.map((s) => ({ ended: s.ended, vendor: s.attributes['llm.vendor'], status: s.status })),
     interrupted: spans.map((s) => s.attributes['llm.interrupted']),
     usage: spans.map((s) => ({
