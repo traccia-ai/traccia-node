@@ -234,7 +234,7 @@ export class TracciaAgentsTracingProcessor {
     const siblings = this.waitingOn.get(parentId) ?? [];
     siblings.push(span.spanId);
     this.waitingOn.set(parentId, siblings);
-    entry.timer = setTimeout(() => this.release(span.spanId), this.parentWaitMs);
+    entry.timer = setTimeout(() => this.waitExpired(span.spanId), this.parentWaitMs);
     // Never keep the process alive just to place a span.
     (entry.timer as { unref?: () => void }).unref?.();
     if (this.pending.size > PENDING_LIMIT) {
@@ -246,10 +246,39 @@ export class TracciaAgentsTracingProcessor {
   }
 
   /**
+   * A held span's wait ran out. If its parent is held too, it keeps waiting: the parent
+   * may still start under its own parent, and starting it (or the parent's own wait
+   * running out) releases this span. Only a span whose parent is not held, or one in a
+   * parent-id loop, is released here.
+   */
+  private waitExpired(spanId: string): void {
+    const entry = this.pending.get(spanId);
+    if (!entry) return;
+    entry.timer = undefined;
+    const seen = new Set<string>([spanId]);
+    for (
+      let parentId: string | undefined = entry.parentId;
+      parentId !== undefined && this.pending.has(parentId);
+      parentId = this.pending.get(parentId)?.parentId
+    ) {
+      // A loop of held spans has no ancestor whose wait can end it: release it now.
+      if (seen.has(parentId)) {
+        this.release(spanId);
+        return;
+      }
+      // An ancestor still waiting on its own timer releases this span when it starts.
+      if (this.pending.get(parentId)?.timer !== undefined) return;
+      seen.add(parentId);
+    }
+    this.release(spanId);
+  }
+
+  /**
    * Stop waiting for a held span. If its parent is held too, the topmost held ancestor
    * is released first: starting it releases its waiting children, so each span still
-   * starts under its own parent rather than the trace root. Applies to wait timeouts,
-   * eviction, and forceFlush()/shutdown(), whatever order the spans were held in.
+   * starts under its own parent rather than the trace root. Applies to eviction,
+   * forceFlush()/shutdown(), parent-id loops, and a wait that ran out with no held
+   * ancestor still waiting, whatever order the spans were held in.
    */
   private release(spanId: string): void {
     let top = spanId;

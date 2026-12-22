@@ -55,7 +55,7 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
     (processor as any).tracer = provider.getTracer('openai.agents');
   });
 
-  it('ticket repro: with no active Traccia span, root and children share one trace and link to parents', () => {
+  it('with no active Traccia span, root and children share one trace and link to parents', () => {
     processor.onTraceStart({ traceId: 'trace_a', name: 'Agent workflow' });
     processor.onSpanStart(span('span_root', 'trace_a', null, 'agent', 'triage'));
     processor.onSpanStart(span('span_child', 'trace_a', 'span_root', 'function', 'lookup'));
@@ -153,7 +153,7 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
   });
 
   it('uses the time between callbacks when the SDK gives only a start', async () => {
-    // Review: a start recorded 30s back with no end must not report 30s of work.
+    // A start recorded 30s back with no end must not report 30s of work.
     const started = Date.now() - 30_000;
     processor.onTraceStart({ traceId: 'trace_os', name: 'wf' });
     (processor as any).traceMap.get('trace_os').span.startTimeNs = msToNs(started - 1_000);
@@ -180,7 +180,7 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
   });
 
   it('times a held span without timestamps by its callbacks, not by when waiting stopped', async () => {
-    // Review: a child that finished before the workflow ended appeared ~5s after it.
+    // A child that finished before the workflow ended appeared ~5s after it.
     processor = new TracciaAgentsTracingProcessor({ parentWaitMs: 200 });
     (processor as any).tracer = provider.getTracer('openai.agents');
     processor.onTraceStart({ traceId: 'trace_hc', name: 'wf' });
@@ -379,8 +379,8 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
     expect((processor as any).pending.size).toBe(0);
   });
 
-  // Review: a child held before its parent (both waiting on a missing grandparent) was
-  // released first and attached to the trace root although its parent was buffered.
+  // A child held before its parent (both waiting on a missing grandparent) must be
+  // released after its parent, so it starts under the parent, not the trace root.
   const holdChildThenParent = (traceId: string) => {
     processor.onTraceStart({ traceId, name: 'wf' });
     processor.onSpanStart(span('child', traceId, 'parent', 'function', 'lookup'));
@@ -418,6 +418,64 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
     expectChildUnderParentUnderRoot();
   });
 
+  it('a child whose wait runs out keeps waiting while its held parent is still waiting', () => {
+    // parentWaitMs 100: child held at t=0, parent held at t=50, grandparent starts at
+    // t=120. The child's wait runs out at t=100 while the parent still waits (until
+    // t=150), so the child keeps waiting and both start under the grandparent.
+    jest.useFakeTimers();
+    try {
+      processor = new TracciaAgentsTracingProcessor({ parentWaitMs: 100 });
+      (processor as any).tracer = provider.getTracer('openai.agents');
+      const traceId = 'trace_wait_parent';
+      processor.onTraceStart({ traceId, name: 'wf' });
+      processor.onSpanStart(span('child', traceId, 'parent', 'function', 'lookup'));
+      jest.advanceTimersByTime(50);
+      processor.onSpanStart(span('parent', traceId, 'grandparent', 'agent', 'triage'));
+      jest.advanceTimersByTime(50); // t=100: the child's wait runs out
+      expect((processor as any).pending.has('child')).toBe(true);
+      expect((processor as any).pending.has('parent')).toBe(true);
+      jest.advanceTimersByTime(20); // t=120
+      processor.onSpanStart(span('grandparent', traceId, null, 'agent', 'planner'));
+      expect((processor as any).pending.size).toBe(0);
+      for (const [id, parentId] of [['child', 'parent'], ['parent', 'grandparent'], ['grandparent', null]] as const) {
+        processor.onSpanEnd(span(id, traceId, parentId, id === 'child' ? 'function' : 'agent', { child: 'lookup', parent: 'triage', grandparent: 'planner' }[id]));
+      }
+      processor.onTraceEnd({ traceId });
+      jest.advanceTimersByTime(200); // no timer left to fire and move a span
+      const s = byName();
+      expect(s['agent.planner'].parentSpanId).toBe(s['wf'].context.spanId);
+      expect(s['agent.triage'].parentSpanId).toBe(s['agent.planner'].context.spanId);
+      expect(s['agent.tool.lookup'].parentSpanId).toBe(s['agent.triage'].context.spanId);
+      expect(traceIds(ended)).toEqual(new Set([s['wf'].context.traceId]));
+      expect((processor as any).waitingOn.size).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('releases a child and its held parent when the parent\'s own wait runs out', () => {
+    jest.useFakeTimers();
+    try {
+      processor = new TracciaAgentsTracingProcessor({ parentWaitMs: 100 });
+      (processor as any).tracer = provider.getTracer('openai.agents');
+      const traceId = 'trace_wait_parent_timeout';
+      processor.onTraceStart({ traceId, name: 'wf' });
+      processor.onSpanStart(span('child', traceId, 'parent', 'function', 'lookup'));
+      jest.advanceTimersByTime(50);
+      processor.onSpanStart(span('parent', traceId, 'grandparent', 'agent', 'triage'));
+      jest.advanceTimersByTime(60); // t=110: only the child's wait has run out
+      expect((processor as any).pending.size).toBe(2);
+      jest.advanceTimersByTime(40); // t=150: the parent's wait runs out
+      expect((processor as any).pending.size).toBe(0);
+      processor.onSpanEnd(span('child', traceId, 'parent', 'function', 'lookup'));
+      processor.onSpanEnd(span('parent', traceId, 'grandparent', 'agent', 'triage'));
+      processor.onTraceEnd({ traceId });
+      expectChildUnderParentUnderRoot();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('releases a chain of buffered spans top down, whatever order they were held in', () => {
     processor.onTraceStart({ traceId: 'trace_chain', name: 'wf' });
     processor.onSpanStart(span('c', 'trace_chain', 'b', 'custom', 'c'));
@@ -430,6 +488,26 @@ describe('OpenAI Agents processor hierarchy (TRC-294)', () => {
     expect(s['agent.custom.a'].parentSpanId).toBe(s['wf'].context.spanId);
     expect(s['agent.custom.b'].parentSpanId).toBe(s['agent.custom.a'].context.spanId);
     expect(s['agent.custom.c'].parentSpanId).toBe(s['agent.custom.b'].context.spanId);
+  });
+
+  it('releases spans whose parent ids form a loop once their waits run out', () => {
+    jest.useFakeTimers();
+    try {
+      processor = new TracciaAgentsTracingProcessor({ parentWaitMs: 100 });
+      (processor as any).tracer = provider.getTracer('openai.agents');
+      processor.onTraceStart({ traceId: 'trace_loop_wait', name: 'wf' });
+      processor.onSpanStart(span('x', 'trace_loop_wait', 'y', 'custom', 'x'));
+      jest.advanceTimersByTime(50);
+      processor.onSpanStart(span('y', 'trace_loop_wait', 'x', 'custom', 'y'));
+      jest.advanceTimersByTime(60); // x's wait ran out; y is still waiting
+      expect((processor as any).pending.size).toBe(2);
+      jest.advanceTimersByTime(40); // y's wait runs out: nothing else can release the loop
+      expect((processor as any).pending.size).toBe(0);
+      expect((processor as any).waitingOn.size).toBe(0);
+      processor.shutdown();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('releases spans whose parent ids form a loop without hanging', () => {
@@ -515,7 +593,7 @@ describe('Span end time handed to OpenTelemetry', () => {
   };
 
   it('is the end Traccia records when the start was given, even for end() with no time', () => {
-    // Review: with a given start, OTel used its own clock for end() and could disagree.
+    // With a given start, OTel used its own clock for end() and could disagree.
     const { Span } = require('../tracer/span');
     const { nsToHrTime } = require('../tracer/span');
     const { otel, ends } = fakeOtelSpan();
