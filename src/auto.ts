@@ -247,10 +247,20 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
   provider.setSampler(sampler);
 
   // Create exporter
+  const exporters: ISpanExporter[] = [];
   let exporter: ISpanExporter;
 
   if (config.exporter) {
     exporter = config.exporter;
+  } else if (!apiKey && isTracciaEndpoint(endpoint)) {
+    // With no API key, nothing is sent to Traccia: the request could not be
+    // authenticated, and the spans carry prompt and completion text. A custom
+    // endpoint (a local collector, Jaeger) still gets spans without a key.
+    console.warn(
+      'Traccia: no API key set, so traces stay on this machine and are not sent to Traccia. ' +
+        'Set TRACCIA_API_KEY (or init({ apiKey })) to send them.',
+    );
+    exporter = NO_EXPORT;
   } else if (useOtlp !== false) {
     exporter = new OtlpExporter({
       endpoint,
@@ -265,16 +275,24 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
     });
   }
 
+  if (exporter !== NO_EXPORT) {
+    exporters.push(exporter);
+  }
+
   if (config.enableConsoleExporter || loadedConfig.exporters.enable_console) {
-    const consoleExporter = new ConsoleExporter();
-    exporter = new CompositeExporter([exporter, consoleExporter]);
+    exporters.push(new ConsoleExporter());
   }
 
   if (config.enableFileExporter || loadedConfig.exporters.enable_file) {
     const filePath = config.fileExporterPath || loadedConfig.exporters.file_exporter_path || 'traces.jsonl';
     const resetOnStart = config.resetTraceFile || loadedConfig.exporters.reset_trace_file || false;
-    const fileExporter = new FileExporter({ filePath, resetOnStart });
-    exporter = new CompositeExporter([exporter, fileExporter]);
+    exporters.push(new FileExporter({ filePath, resetOnStart }));
+  }
+
+  if (exporters.length === 1) {
+    exporter = exporters[0];
+  } else if (exporters.length > 1) {
+    exporter = new CompositeExporter(exporters);
   }
 
   // Add processors
@@ -486,6 +504,24 @@ function registerShutdown(provider: TracerProvider, _processor: BatchSpanProcess
 export const startTracing = init;
 
 let _registeredShutdown = false;
+
+/** True for the Traccia default endpoint or any other Traccia-hosted one. */
+export function isTracciaEndpoint(url: string | undefined): boolean {
+  if (!url) return true;
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return host === 'traccia.ai' || host.endsWith('.traccia.ai');
+}
+
+/** Exports nothing: used when no exporter is configured. */
+const NO_EXPORT: ISpanExporter = {
+  export: () => true,
+  shutdown: () => undefined,
+};
 
 /**
  * Composite exporter combining multiple exporters.
