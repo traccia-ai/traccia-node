@@ -182,6 +182,8 @@ export interface RateLimitingProcessorOptions extends RateLimiterOptions {
 export class RateLimitingSpanProcessor implements ISpanProcessor {
     private nextProcessor?: ISpanProcessor;
     private rateLimiter: RateLimiter;
+    // Spans between onEnd() and the next processor (waiting for a token, or being handed on).
+    private pending = new Set<Promise<void>>();
 
     constructor(options: RateLimitingProcessorOptions = {}) {
         this.nextProcessor = options.nextProcessor;
@@ -205,7 +207,24 @@ export class RateLimitingSpanProcessor implements ISpanProcessor {
      *
      * If rate limit is exceeded, span is dropped and not passed to next processor.
      */
-    async onEnd(span: ISpan): Promise<void> {
+    onEnd(span: ISpan): Promise<void> {
+        const handoff = this.limitAndForward(span);
+        this.pending.add(handoff);
+        const forget = (): void => {
+            this.pending.delete(handoff);
+        };
+        handoff.then(forget, forget);
+        return handoff;
+    }
+
+    /** Wait until every span that reached onEnd() was handed on or dropped. */
+    private async settlePending(): Promise<void> {
+        while (this.pending.size > 0) {
+            await Promise.allSettled([...this.pending]);
+        }
+    }
+
+    private async limitAndForward(span: ISpan): Promise<void> {
         // Check rate limit
         const allowed = await this.rateLimiter.acquire(span);
         if (!allowed) {
@@ -224,6 +243,8 @@ export class RateLimitingSpanProcessor implements ISpanProcessor {
      * Shutdown processor and log final stats.
      */
     async shutdown(): Promise<void> {
+        // Spans the limiter is still deciding on are handed on before the next processor stops.
+        await this.settlePending();
         const stats = this.rateLimiter.getStats();
         if (stats.enabled && stats.droppedSpans > 0) {
             // eslint-disable-next-line no-console
@@ -242,8 +263,21 @@ export class RateLimitingSpanProcessor implements ISpanProcessor {
      * Force flush - pass through to next processor.
      */
     async forceFlush(timeoutMs: number = 30000): Promise<void> {
-        if (this.nextProcessor?.forceFlush) {
-            await this.nextProcessor.forceFlush(timeoutMs);
+        // The limiter wait and the batch flush share one deadline.
+        const deadline = Date.now() + timeoutMs;
+        let timer: NodeJS.Timeout | undefined;
+        const expired = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+        });
+        try {
+            await Promise.race([this.settlePending(), expired]);
+        } finally {
+            clearTimeout(timer);
+        }
+        const remaining = deadline - Date.now();
+        // The batch processor reads a timeout of 0 as "no deadline", so a spent budget stops here.
+        if (remaining > 0 && this.nextProcessor?.forceFlush) {
+            await this.nextProcessor.forceFlush(remaining);
         }
     }
 
