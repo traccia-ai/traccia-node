@@ -1,8 +1,18 @@
 import { ReadableSpan, TimedEvent } from '@opentelemetry/sdk-trace-base';
 import type { Resource as ResourceType } from '@opentelemetry/resources';
-const { resourceFromAttributes } = require('@opentelemetry/resources');
-const OTLPModule = require('@opentelemetry/exporter-trace-otlp-proto');
-const OTLPTraceExporter = OTLPModule.OTLPTraceExporter || OTLPModule.default?.OTLPTraceExporter || OTLPModule.default;
+import { asSdkTraffic } from '../context/sdk-traffic';
+// These load with require() on purpose: the ESM build gets a real require (see tsup.config.ts),
+// so both builds share the CommonJS copies of the OpenTelemetry packages.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { resourceFromAttributes } = require('@opentelemetry/resources') as typeof import('@opentelemetry/resources');
+type OTLPTraceExporterClass = typeof import('@opentelemetry/exporter-trace-otlp-proto').OTLPTraceExporter;
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const OTLPModule = require('@opentelemetry/exporter-trace-otlp-proto') as {
+    OTLPTraceExporter?: OTLPTraceExporterClass;
+    default?: OTLPTraceExporterClass & { OTLPTraceExporter?: OTLPTraceExporterClass };
+};
+const OTLPTraceExporter =
+    OTLPModule.OTLPTraceExporter || OTLPModule.default?.OTLPTraceExporter || OTLPModule.default;
 
 // Inline types to bypass build issue with @opentelemetry/api
 enum SpanStatusCode {
@@ -44,9 +54,12 @@ export interface OtlpExporterOptions {
 }
 
 export class OtlpExporter implements ISpanExporter {
-    private exporter: any; // OTLPTraceExporter
+    private exporter: InstanceType<OTLPTraceExporterClass>;
     private resource: ResourceType;
     private instrumentationScope: InstrumentationScope;
+    private exporterConfig: { url?: string; headers: Record<string, string> };
+    private timeoutMillis: number;
+    private deadline?: number;
 
     constructor(options: OtlpExporterOptions = {}) {
         const headers = { ...(options.headers || {}) };
@@ -54,9 +67,10 @@ export class OtlpExporter implements ISpanExporter {
             headers['Authorization'] = `Bearer ${options.apiKey}`;
         }
 
+        this.exporterConfig = { url: options.endpoint, headers };
+        this.timeoutMillis = options.timeout ?? 10000; // OTel's default
         this.exporter = new OTLPTraceExporter({
-            url: options.endpoint,
-            headers: headers,
+            ...this.exporterConfig,
             timeoutMillis: options.timeout, // defaults to 10s in OTel
         });
 
@@ -84,11 +98,37 @@ export class OtlpExporter implements ISpanExporter {
 
         const readableSpans: ReadableSpan[] = spans.map((span) => this.toReadableSpan(span));
 
-        return new Promise((resolve) => {
-            this.exporter.export(readableSpans, (result) => {
-                resolve(result.code === 0); // ExportResultCode.SUCCESS = 0
+        let exporter = this.exporter;
+        if (this.deadline !== undefined) {
+            const remaining = this.deadline - Date.now();
+            if (remaining <= 0) {
+                return false;
+            }
+            // OTel bounds an export and its retries by the timeout it was built with, so one
+            // built with the time left ends all its requests and retry timers by the deadline.
+            exporter = new OTLPTraceExporter({
+                ...this.exporterConfig,
+                timeoutMillis: Math.min(remaining, this.timeoutMillis),
             });
+        }
+
+        // SDK traffic: outbound HTTP checks never apply to the export.
+        const ok = await new Promise<boolean>((resolve) => {
+            asSdkTraffic(() =>
+                exporter.export(readableSpans, (result) => {
+                    resolve(Number(result.code) === 0); // ExportResultCode.SUCCESS = 0
+                }),
+            );
         });
+        if (exporter !== this.exporter) {
+            await exporter.shutdown().catch(() => undefined);
+        }
+        return ok;
+    }
+
+    /** See ISpanExporter.setExportDeadline. */
+    setExportDeadline(deadline: number): void {
+        this.deadline = deadline;
     }
 
     async shutdown(): Promise<void> {
@@ -122,7 +162,7 @@ export class OtlpExporter implements ISpanExporter {
         const events: TimedEvent[] = span.events.map(e => ({
             name: e.name,
             time: this.nsToHrTime(e.timestamp), // e.timestamp is number (ns)
-            attributes: e.attributes as any,
+            attributes: e.attributes as TimedEvent['attributes'],
         }));
 
         const parentSpanContext = span.parentSpanId
@@ -147,14 +187,13 @@ export class OtlpExporter implements ISpanExporter {
             startTime,
             endTime,
             status,
-            attributes: span.attributes as any,
+            attributes: span.attributes,
             links: [], // Traccia doesn't support links yet
             events,
             duration,
             ended: true, // we assume only ended spans are exported
             resource: this.resource,
             instrumentationLibrary: this.instrumentationScope, // Backwards compatibility for some versions
-            // @ts-ignore
             instrumentationScope: this.instrumentationScope,
             droppedAttributesCount: 0,
             droppedEventsCount: 0,

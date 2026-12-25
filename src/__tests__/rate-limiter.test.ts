@@ -85,6 +85,16 @@ describe('RateLimiter', () => {
         const stats = limiter.getStats();
         expect(stats.totalSpans).toBe(0);
     });
+
+    it('should admit spans for positive fractional maxSpansPerSecond after refill', async () => {
+        const limiter = new RateLimiter({ maxSpansPerSecond: 0.5, maxBlockMs: 0 });
+        expect(await limiter.acquire(mockSpan)).toBe(true);
+        expect(await limiter.acquire(mockSpan)).toBe(false);
+
+        jest.advanceTimersByTime(100_000);
+        expect(await limiter.acquire(mockSpan)).toBe(true);
+        expect(await limiter.acquire(mockSpan)).toBe(false);
+    });
 });
 
 describe('RateLimitingSpanProcessor', () => {

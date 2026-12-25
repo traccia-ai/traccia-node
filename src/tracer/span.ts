@@ -3,9 +3,10 @@
  */
 
 import { Span as OTelSpan, SpanStatusCode } from '@opentelemetry/api';
+import type { AttributeValue, Attributes } from '@opentelemetry/api';
 import { ISpan, SpanStatus, SpanEvent, ISpanContext } from '../types';
 import type { TracerProvider } from './provider';
-import { forgetTrace } from '../governance/evidence';
+import { forgetTrace, spanLocalRootId } from '../governance/evidence';
 
 /**
  * Span implementation representing a unit of work.
@@ -19,36 +20,34 @@ export class Span implements ISpan {
   public endTimeNs?: number;
   public name: string;
   public parentSpanId?: string;
+  public otelSpan: OTelSpan;
   public parentSpanContext?: ISpanContext;
-  public isRemoteParent?: boolean;
-  public isLocalRoot?: boolean;
+  public isRemoteParent: boolean;
+  public isLocalRoot: boolean;
   public localRootSpanId?: string;
 
-  private otelSpan: OTelSpan;
-  private provider: TracerProvider;
+  private provider?: TracerProvider;
   private ended = false;
 
-  constructor(
+  public constructor(
     name: string,
     otelSpan: OTelSpan,
     provider?: TracerProvider,
     parentSpanId?: string,
     attributes?: Record<string, unknown>,
-    parentSpanContext?: ISpanContext,
-    isRemoteParent?: boolean,
+    isRemoteParent: boolean = false,
     isLocalRoot?: boolean,
-    localRootSpanId?: string,
+    localRootSpanId?: string
   ) {
     this.name = name;
     this.otelSpan = otelSpan;
-    this.provider = provider as TracerProvider;
+    this.provider = provider;
     this.parentSpanId = parentSpanId;
-    this.parentSpanContext = parentSpanContext;
-    this.isRemoteParent = isRemoteParent ?? Boolean((otelSpan as any)?.parentSpanContext?.isRemote ?? parentSpanContext?.isRemote);
-    this.isLocalRoot = isLocalRoot ?? (!parentSpanId || this.isRemoteParent);
-    this.localRootSpanId = localRootSpanId ?? (this.isLocalRoot ? otelSpan.spanContext().spanId : undefined);
     this.attributes = attributes ? { ...attributes } : {};
     this.startTimeNs = Math.floor((performance.timeOrigin + performance.now()) * 1_000_000);
+    this.isRemoteParent = isRemoteParent;
+    this.isLocalRoot = isLocalRoot ?? (parentSpanId === undefined || isRemoteParent);
+    this.localRootSpanId = localRootSpanId ?? (this.isLocalRoot ? otelSpan.spanContext().spanId : undefined);
   }
 
   get context(): ISpanContext {
@@ -57,7 +56,7 @@ export class Span implements ISpan {
       traceId: ctx.traceId,
       spanId: ctx.spanId,
       traceFlags: ctx.traceFlags,
-      traceState: ctx.traceState?.serialize(),
+      traceState: ctx.traceState?.serialize() || undefined,
       isRemote: ctx.isRemote,
     };
   }
@@ -78,7 +77,7 @@ export class Span implements ISpan {
   setAttribute(key: string, value: unknown): void {
     if (this.ended) return;
     this.attributes[key] = value;
-    this.otelSpan.setAttribute(key, value as any);
+    this.otelSpan.setAttribute(key, value as AttributeValue);
   }
 
   /**
@@ -131,8 +130,8 @@ export class Span implements ISpan {
     this.otelSpan.end();
 
     // The run is over once its local root span ends; drop its policy evidence.
-    if (!this.parentSpanId || this.isRemoteParent) {
-      forgetTrace(this.context?.traceId);
+    if (this.isLocalRoot) {
+      forgetTrace(this.context?.traceId, spanLocalRootId(this));
     }
   }
 
@@ -145,7 +144,7 @@ export class Span implements ISpan {
       // SpanEvent.timestamp is epoch ns; OTel accepts [seconds, nanos]
       const ns = event.timestamp;
       const time: [number, number] = [Math.floor(ns / 1e9), Math.floor(ns % 1e9)];
-      this.otelSpan.addEvent(event.name, attrs as any, time);
+      this.otelSpan.addEvent(event.name, attrs as Attributes, time);
     }
     if (this.status === SpanStatus.ERROR) {
       this.otelSpan.setStatus({ code: SpanStatusCode.ERROR, message: this.statusDescription });

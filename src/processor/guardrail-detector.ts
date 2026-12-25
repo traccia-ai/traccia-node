@@ -8,7 +8,7 @@
  * been processed, so the full picture is available.
  * 
  * State is scoped by trace ID and local request root ID, finalized entries are
- * cleared immediately, and active/grace state is bounded by both size and TTL.
+ * cleared immediately, and active/grace state is bounded by size, TTL, and per-trace caps.
  */
 
 import { ISpan, ISpanProcessor } from "../types";
@@ -24,6 +24,10 @@ export interface GuardrailDetectorOptions {
   maxTraces?: number;
   /** Time limit in milliseconds for retaining incomplete or finalized trace entries (default: 1 hour). */
   traceTtlMs?: number;
+  /** Maximum number of spans retained per active trace (default: 500). */
+  maxSpansPerTrace?: number;
+  /** Maximum number of findings retained per active trace (default: 500). */
+  maxFindingsPerTrace?: number;
 }
 
 function isLocalRootSpan(span: ISpan): boolean {
@@ -47,15 +51,20 @@ interface TraceState {
   spanIds: (string | null)[];
   findings: GuardrailFindingWithMeta[];
   updatedAt: number;
+  truncated: boolean;
 }
 
 export class GuardrailDetectorProcessor implements ISpanProcessor {
   private static readonly DEFAULT_MAX_TRACES = 10000;
   private static readonly DEFAULT_TRACE_TTL_MS = 60 * 60 * 1000;
+  private static readonly DEFAULT_MAX_SPANS_PER_TRACE = 500;
+  private static readonly DEFAULT_MAX_FINDINGS_PER_TRACE = 500;
 
   private heuristicsEnabled: boolean;
   private maxTraces: number;
   private traceTtlMs: number;
+  private maxSpansPerTrace: number;
+  private maxFindingsPerTrace: number;
   private traces: Map<string, TraceState> = new Map();
   private finalizedTraces: Map<string, number> = new Map();
 
@@ -63,6 +72,14 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
     this.heuristicsEnabled = options?.heuristicsEnabled ?? true;
     this.maxTraces = options?.maxTraces ?? GuardrailDetectorProcessor.DEFAULT_MAX_TRACES;
     this.traceTtlMs = options?.traceTtlMs ?? GuardrailDetectorProcessor.DEFAULT_TRACE_TTL_MS;
+    this.maxSpansPerTrace = Math.max(
+      0,
+      options?.maxSpansPerTrace ?? GuardrailDetectorProcessor.DEFAULT_MAX_SPANS_PER_TRACE,
+    );
+    this.maxFindingsPerTrace = Math.max(
+      0,
+      options?.maxFindingsPerTrace ?? GuardrailDetectorProcessor.DEFAULT_MAX_FINDINGS_PER_TRACE,
+    );
   }
 
   /**
@@ -81,6 +98,14 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
     return this.finalizedTraces.size;
   }
 
+  /**
+   * Return counts of spans and findings currently retained for an active trace scope.
+   */
+  public getRetainedCounts(traceId: string, localRootSpanId?: string): { spans: number; findings: number } {
+    const scopeKey = localRootSpanId ? `${traceId}:${localRootSpanId}` : traceId;
+    const state = this.traces.get(scopeKey);
+    return state ? { spans: state.spanAttrs.length, findings: state.findings.length } : { spans: 0, findings: 0 };
+  }
   public onEnd(span: ISpan): void {
     try {
       const attrs = span.attributes;
@@ -126,7 +151,7 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
       let state = this.traces.get(scopeKey);
       if (!state) {
         this.evictIfFull(this.traces, this.maxTraces);
-        state = { spanAttrs: [], spanIds: [], findings: [], updatedAt: now };
+        state = { spanAttrs: [], spanIds: [], findings: [], updatedAt: now, truncated: false };
         this.traces.set(scopeKey, state);
       } else {
         // Refresh LRU order and update timestamp
@@ -135,9 +160,26 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         this.traces.set(scopeKey, state);
       }
 
-      state.spanAttrs.push(attrs);
-      state.spanIds.push(spanId);
-      state.findings.push(...findings);
+      if (state.spanAttrs.length < this.maxSpansPerTrace) {
+        state.spanAttrs.push(attrs);
+        state.spanIds.push(spanId);
+      } else {
+        state.truncated = true;
+      }
+
+      if (findings.length > 0) {
+        if (state.findings.length < this.maxFindingsPerTrace) {
+          const remaining = this.maxFindingsPerTrace - state.findings.length;
+          if (findings.length > remaining) {
+            state.findings.push(...findings.slice(0, remaining));
+            state.truncated = true;
+          } else {
+            state.findings.push(...findings);
+          }
+        } else {
+          state.truncated = true;
+        }
+      }
 
       if (isRoot) {
         this.writeSummary(span, scopeKey);
@@ -204,6 +246,11 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         heuristicsEnabled: this.heuristicsEnabled,
       });
 
+      const limitations = [...summary.limitations];
+      if (state.truncated) {
+        limitations.push('Per-trace retention cap reached; summary reflects bounded trace data.');
+      }
+
       const summaryJson = JSON.stringify({
         detected_categories: summary.detected_categories,
         triggered_categories: summary.triggered_categories,
@@ -215,7 +262,7 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         })),
         coverage_confidence: summary.coverage_confidence,
         capabilities_observed: summary.capabilities_observed,
-        limitations: summary.limitations,
+        limitations,
       });
 
       span.setAttribute("guardrail.summary", summaryJson);

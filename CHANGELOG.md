@@ -6,7 +6,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- `init({ exitFlushTimeoutMs })` sets how long exporting may take when the process ends without `stopTracing()` (default 5000 ms). Exporters can implement the optional `setExportDeadline(deadline)` to be bounded by it; the SDK's OTLP and HTTP exporters do
+
 ### Fixed
+- Spans are exported when a process ends without calling `stopTracing()`. A script or job that finished normally exited before the 5-second batch timer fired, so its spans were lost; the SDK now flushes and shuts down on `beforeExit`. The SDK's exporter ends that export, retries included, within `exitFlushTimeoutMs`, so an unreachable endpoint cannot hold the process open; the SDK never calls `process.exit()`, so the app's own `beforeExit` work still finishes and the process exits with its `process.exitCode`. A custom exporter without `setExportDeadline()` is waited for on its own timeouts. On SIGINT/SIGTERM it flushes (for up to `exitFlushTimeoutMs`, or until a second signal) and then terminates by that signal, unless the app has its own handler for it, which then decides when to exit and keeps tracing open for spans made while it drains. That ownership lasts for that shutdown only: after the app removes its handler, the next signal terminates again. The SDK checks for the app's handlers when the signal arrives, so a `process.once()` handler counts too, but a second signal after it has fired terminates the process, as it would without the SDK. Before, the SDK's signal handler kept the process running after the flush. Concurrent `stopTracing()` calls tear down once, and the exit hooks act on the current provider after a `stopTracing()` and a new `init()`. `process.exit()` and frozen serverless runtimes skip `beforeExit`, so those apps still need to `await stopTracing()`
+
+## [0.1.24] - 2026-12-23
+
+### Added
+- `init({ checkOutboundHttp: true })` (or `TRACCIA_CHECK_OUTBOUND_HTTP=1`) checks every `fetch()` sent inside `govern()` against your policies before it is sent, so an Environment Boundary policy can stop an agent outside production from calling a production URL. Each redirect hop is checked: redirects are followed hop by hop, and credentials are not forwarded to another origin. A request with `redirect: 'manual'` or `'error'` is checked once. A deny throws `AgentBlockedError` and a held approval `ApprovalPending` before anything is sent. The SDK's own requests to Traccia (policy checks, settle, OTLP export, prompt and eval runtime) are not checked; your code's requests are, even to the Traccia host. Off by default
+
+### Changed
+- After a policy check, the SDK sends the check's `reservation_id` back when it settles the call, so Traccia adjusts the reservation that check made
+
+### Fixed
+- With no API key, `init()` no longer sends spans to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header (also with `useOtlp: false`), so prompt and completion text left the machine and the export failed. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
+- A `maxSpansPerSecond` below 1 no longer drops every span
+
+## [0.1.23] - 2026-12-18
+
+### Added
+- Idempotent tools: `govern({ asType: 'tool', idempotent: true })` gives each call a stable key built from the agent, the tool name and its arguments (narrow it with `keyFields`, `keyTypes` and `keyExtra`; share it across agents with `idempotencyScope: 'workspace'`). With an Idempotency Required policy in Block, a repeat of a finished call throws `IdempotencyRepeatError` (`alreadyDone` is true), a repeat while the first call is still running waits up to `inFlightWaitMs` and is then denied as in flight, and a repeat after a failure that may have happened is held until someone clears it in Traccia. The idempotency options are taken by `govern({ asType: 'tool', ... })` only; `observe()` throws `TypeError` on them
+- `idempotencyKey()` returns the running call's key. Pass it downstream (for example as a payment provider's `Idempotency-Key`) so a duplicate is dropped there too. An approval webhook carries the same key as `idempotency_key`
+- Throw `DefiniteFailure` from a tool, or return `true` from `releaseOn`, when a call surely did not happen, so a retry runs at once. `releaseUnconfirmed: true` lets any retry run with the same key
+- Inside a `govern()` run, a tool the dashboard's Idempotency Required policy lists is idempotent with the dashboard's settings (key fields, scope, key types, retry after an unclear failure), which win over the tool's own; code-only options (`keyExtra`, `releaseOn`, `unconfirmedOn`, `inFlightWaitMs`) are kept. A dashboard key field missing from a call makes it unkeyable (logged once per tool). The status request sends `X-Traccia-Caps: idempotency_tools`
+- A tool marked idempotent in code says so in its check (`in_code`) and span (`tool.idempotent_in_code`), so a policy with no tool list keeps judging it
+
+### Changed
+- A `govern({ asType: 'tool' })` tool called inside a `govern()` run joins it (agent, fail mode, dashboard settings) instead of checking the agent status again, unless it sets its own `agentId`, `policyFailMode` or `failOpen`
+- `checkAgentStatus()` called by your code no longer changes the dashboard settings of the run it is called in
+
+### Fixed
+- `observe({ skipArgs })` now keeps the named arguments out of the `function.args` span attribute; it was ignored, so tokens and PII were recorded. A name matches a parameter name read from the function's source (a listed `...rest` drops all it collects) or a top-level key of a plain-object argument. Destructured parameters, nested keys and minified names are not matched
+
+## [0.1.22] - 2026-11-28
+
+### Added
+- Groq (`groq-sdk`) chat completions are traced. `init()` patches `client.chat.completions.create` for regular and streaming calls; `wrapGroqChatCompletionsCreate()` wraps a client by hand when auto-patching is off. `create()` keeps `.withResponse()` and `.asResponse()`
+- A streamed Groq call's span stays open until the stream is read to the end (recording the full completion and token usage), stopped early (recording the text so far), aborted, or garbage collected. An abort is marked `aborted` and ends the span right away; like an error, it releases the governance reservation if nothing was received yet, and is otherwise charged an estimate of what was received. An abort or error mid-stream keeps the text received so far. Settlement runs as the agent that made the call
+- A Groq stream dropped without being finished (garbage collected) has its request aborted, so Groq stops generating it, and is charged its reservation unless Groq reported usage. A loop stopped with `break` still settles an estimate of what was streamed
+- A Groq call settled from an estimate (no usage reported) is priced locally like reported usage, so a `pricingOverride` applies to it. Its span records the same estimated token counts, with `llm.usage.source` `estimated`, so the cost processor gives it the settled cost and the token counter leaves it alone. A call charged its reservation instead (dropped, or open at shutdown) records the estimate too once any of its response was read: the span shows the tokens observed and their cost, while the Spend Cap is charged the reservation because how much Groq generated is unknown. Likewise a call released for failing before any output (an HTTP 400) shows the cost of its estimated prompt on its span, while nothing is charged
+- `stopTracing()` settles Groq calls still in flight (open streams, requests not yet returned), and stops those with a governance reservation so Groq stops generating what it is charged for; an ungoverned call's span ends, but its stream or request goes on, and a stream is stopped once the app drops it. They are charged their reported usage, or their reservation when it is unknown, within `stopTracing(timeoutMs)` (10 seconds by default), which also bounds the wait for background settles. Their spans end with `llm.interrupted` set to `shutdown`. A call whose policy check is still pending is settled once the check decides, without holding back the request. A `stopTracing()` called while one is in progress returns that one's promise
+- The SIGTERM/SIGINT listener `init()` registers stops no Groq call, since the app keeps running after the signal (often draining its own work): it waits up to 10 seconds for calls in flight to finish, which then settle as usual, and settles the ones still open then at their reported usage or reservation without stopping them; their later end records nothing more, and a stream among them is stopped once the app drops it. A call whose policy check is still pending then is waited for up to 1 second more, so its span ends before the tracer is shut down. It also shuts down the tracer provider in use, not the first one `init()` created, and waits for a `stopTracing()` already in progress instead of starting its own shutdown. A provider is shut down once, whichever of them gets there first
+- A second iterator of a Groq stream already being read (another `[Symbol.asyncIterator]()`, `tee()` or `toReadableStream()`), which groq-sdk refuses with a "consumed stream" error, no longer ends the call: the first iterator's outcome is recorded and settled. Neither does closing an iterator or cancelling a `ReadableStream` before any read, which leaves groq-sdk's stream to be read in full; a stream nobody reads is still ended when garbage collected or at shutdown
+
+### Fixed
+- A governance settle uses the API key, endpoint and agent its policy check used. A call settled during or after `stopTracing()`, which clears the `init()` credentials, is no longer skipped when those were the only credentials
+- The agent enricher prices a span the cost processor left unpriced with the span's `llm.vendor` and cached input tokens, as the cost processor does, so a Groq span is never priced at another provider's rate
+
+## [0.1.21] - 2026-11-21
+
+### Added
+- `traccia-ts pricing:status` shows the LiteLLM commit the prices were built from, and cost spans record it as `llm.pricing.source_ref`
+
+### Changed
+- Requires Node.js 18.19 or newer (`engines` was `>=16.0.0`). Node 18, 20, 22 and 24 are tested
+- `traccia-ts pricing:refresh` downloads Traccia's reviewed pricing snapshot (the file the SDK ships, from traccia-py `main`) when the Traccia platform is unavailable, or always with `--source upstream`, instead of LiteLLM's raw price list. A download that fails the sanity check (too few models, key models unpriced, a price that is not a finite number of 0 or more) is not saved, and a platform response with no models or an invalid price falls back to that snapshot. Models LiteLLM no longer lists keep their last known price, as in the bundled snapshot
+- Bundled prices are the same as the Python SDK's: built from LiteLLM commit `6245f94` (5,320 models). They are refreshed and reviewed in each release instead of being downloaded while the release is built
+- Updated `axios` to 1.21 and `zod` to 4.6.7
+- The npm package no longer includes the test files
+
+### Fixed
+- OpenAI Responses spans record the response text as `llm.completion` and a `llm.finish_reason` (TRC-282). The text was read from the wrong level and type of `output`, so a real response (a `message` item holding `output_text` parts) recorded no completion. `llm.completion` now matches the SDK's `response.output_text`, or the refusal text when the model only refused, for streamed and non-streamed calls. `llm.finish_reason` uses the Chat Completions values: `stop`, `tool_calls` when the response ends with a function or custom tool call, `length` when `max_output_tokens` cut it off, and `content_filter`, which now reaches the provider content-filter guardrail finding as it does for Chat. Failed, cancelled and in-progress responses get no finish reason; `llm.response.status` still records them
+- Anthropic spans record the response text as `llm.completion`, the attribute the trace view reads (TRC-282). Before, it was only in `llm.response`, so Anthropic spans showed no output. All text blocks are joined (an answer with citations arrives as several), matching what a stream records. `llm.response` is still set, as a deprecated alias of `llm.completion`; Anthropic's finish reason stays in `llm.stop_reason`
 - The `traccia.toml` that `traccia init` writes no longer says a root trace is auto-started on init: the Node SDK never does that, each top-level call is its own trace, and `runWithAutoTrace()` groups calls. `auto_start_trace` (read only by the Python SDK) now defaults to `false` there, matching the Python SDK
 - The ES module builds load: `import { init } from "@traccia/sdk/auto"` (and `"@traccia/sdk"`) in an app with `"type": "module"` threw `Dynamic require of "@opentelemetry/resources" is not supported` on import, so only `require()` worked. The ES module bundles now get a real `require` (from `createRequire(import.meta.url)`), so the dependencies and optional provider SDKs the source loads with `require()` resolve as in the CommonJS build
 - A policy `clamp_max_tokens` now sets the token cap the provider API takes: `max_output_tokens` for OpenAI Responses and in Gemini's `generation_config`, `max_completion_tokens` or `max_tokens` (whichever the request used) for OpenAI Chat, `max_tokens` for Anthropic. It used to always add `max_tokens`, which Responses and Gemini reject and which left an existing cap untouched. The policy check also sees that cap. Chat requests without a cap get `max_completion_tokens`, since OpenAI reasoning models reject `max_tokens`

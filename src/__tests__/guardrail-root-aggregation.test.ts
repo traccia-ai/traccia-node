@@ -417,4 +417,66 @@ describe('Guardrail aggregation on trace roots (TRC-295)', () => {
     expect(summaryA.detected_categories).toContain('moderation');
     expect(processor.getTraceCount()).toBe(0);
   });
+
+  it('caps retained child spans and findings within a single long-running trace', () => {
+    const processor = new GuardrailDetectorProcessor({
+      heuristicsEnabled: true,
+      maxSpansPerTrace: 10,
+      maxFindingsPerTrace: 8,
+    });
+    const traceId = 'trc-295-long-single-trace';
+
+    for (let i = 0; i < 100; i++) {
+      const childSpan: any = {
+        attributes: {
+          'llm.model': 'gpt-4o',
+          'llm.finish_reason': 'content_filter',
+        },
+        setAttribute(key: string, value: any) {
+          this.attributes[key] = value;
+        },
+        context: { traceId, spanId: `child-${i}` },
+        parentSpanId: 'root-long',
+      };
+      processor.onEnd(childSpan);
+    }
+
+    expect(processor.getTraceCount()).toBe(1);
+    expect(processor.getRetainedCounts(traceId)).toEqual({ spans: 10, findings: 8 });
+
+    const rootSpan: any = {
+      attributes: { 'agent.name': 'long-trace-agent' },
+      setAttribute(key: string, value: any) {
+        this.attributes[key] = value;
+      },
+      context: { traceId, spanId: 'root-long' },
+      parentSpanId: undefined,
+    };
+    processor.onEnd(rootSpan);
+
+    expect(processor.getTraceCount()).toBe(0);
+    expect(rootSpan.attributes['guardrail.finding.count']).toBe(8);
+    const summary = JSON.parse(rootSpan.attributes['guardrail.summary'] as string);
+    expect(summary.detected_categories).toContain('moderation');
+    expect(summary.limitations).toContain('Per-trace retention cap reached; summary reflects bounded trace data.');
+
+    // Also verify default processor bounds a single trace with 1,000+ children
+    const defaultProcessor = new GuardrailDetectorProcessor({ heuristicsEnabled: true });
+    const hugeTraceId = 'trc-295-default-capped-trace';
+    for (let i = 0; i < 1200; i++) {
+      defaultProcessor.onEnd({
+        attributes: { 'llm.model': 'gpt-4o', 'llm.finish_reason': 'content_filter' },
+        setAttribute(key: string, value: any) {
+          this.attributes[key] = value;
+        },
+        context: { traceId: hugeTraceId, spanId: `huge-child-${i}` },
+        parentSpanId: 'huge-root',
+      } as any);
+    }
+
+    const retained = defaultProcessor.getRetainedCounts(hugeTraceId);
+    expect(retained.spans).toBe(500);
+    expect(retained.findings).toBe(500);
+    defaultProcessor.shutdown();
+  });
 });

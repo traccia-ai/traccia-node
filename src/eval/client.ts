@@ -3,8 +3,12 @@
  */
 
 import axios from 'axios';
+import { asSdkTraffic } from '../context/sdk-traffic';
 import { resolveCredentials } from '../prompts/client';
 import { EvaluateError } from './errors';
+
+/** A JSON object returned by the eval runtime API. */
+export type ApiRecord = Record<string, unknown>;
 
 async function request(
   method: 'GET' | 'POST',
@@ -15,31 +19,34 @@ async function request(
     body?: Record<string, unknown>;
     timeout?: number;
   },
-): Promise<any> {
+): Promise<ApiRecord> {
   const { apiKey, baseUrl } = resolveCredentials({
     apiKey: opts?.apiKey,
     promptApiBase: opts?.promptApiBase,
   });
   try {
-    const resp = await axios.request({
-      method,
-      url: `${baseUrl}${path}`,
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      data: opts?.body,
-      timeout: opts?.timeout ?? 60000,
-      validateStatus: () => true,
-    });
+    const resp = await asSdkTraffic(() =>
+      axios.request<ApiRecord>({
+        method,
+        url: `${baseUrl}${path}`,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        data: opts?.body,
+        timeout: opts?.timeout ?? 60000,
+        validateStatus: () => true,
+      }),
+    );
     if (resp.status >= 400) {
       const detail = resp.data?.detail ?? resp.statusText;
       throw new EvaluateError(`Eval runtime ${resp.status}: ${JSON.stringify(detail)}`);
     }
     return resp.data;
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (err instanceof EvaluateError) throw err;
-    throw new EvaluateError(`Eval runtime request failed: ${err?.message || err}`);
+    const message = (err as { message?: unknown } | null | undefined)?.message;
+    throw new EvaluateError(`Eval runtime request failed: ${String(message || err)}`);
   }
 }
 
