@@ -20,7 +20,7 @@ import { OtlpExporter } from './exporter/otlp-exporter';
 import { ConsoleExporter } from './exporter/console-exporter';
 import { FileExporter } from './exporter/file-exporter';
 import { loadConfig } from './config/config';
-import { setClientConfig, clearClientConfig } from './config/client-config';
+import { setClientConfig, clearClientConfig, getClientConfig } from './config/client-config';
 import { loadEnvFile, findAgentConfigPath } from './config/env-config';
 import { getActiveSourceRef, loadPricingWithSource } from './config/pricing-config';
 import { resolveServiceName } from './config/service-name';
@@ -37,13 +37,19 @@ import {
   getAgentName,
   getEnv as getRuntimeEnv,
 } from './config/runtime-config';
-import { CostResolver, setResolver } from './processor/cost-resolver';
+import { CostResolver, peekResolver, restoreResolver, setResolver } from './processor/cost-resolver';
 import { SDKConfig, ISpanExporter, ISpanProcessor, ITracer } from './types';
 import { ConfigError } from './errors';
-import { configureGovernance } from './governance/config';
-import { outboundHttpEnabled, patchOutboundFetch, setOutboundHttpChecks } from './governance/outbound-http';
+import { configureGovernance, restoreGovernanceConfig, snapshotGovernanceConfig } from './governance/config';
+import {
+  outboundHttpEnabled,
+  patchOutboundFetch,
+  restoreOutboundHttpChecks,
+  setOutboundHttpChecks,
+  snapshotOutboundHttpChecks,
+} from './governance/outbound-http';
 import { drainOpenCalls, settleOpenCalls, SHUTDOWN_SETTLE_TIMEOUT_MS } from './governance/pep';
-import { configurePrompts } from './prompts';
+import { configurePrompts, restorePromptsConfig, snapshotPromptsConfig } from './prompts';
 import { patchGemini } from './instrumentation/gemini';
 import { patchGroq, patchGroqEsm } from './instrumentation/groq';
 import { patchAxios } from './instrumentation/axios';
@@ -59,6 +65,11 @@ export interface TracciaRuntime {
   costProvider?: TracerProvider | null;
   /** The stopTracing() in progress; calls made meanwhile return it. */
   stopping?: Promise<void>;
+  /**
+   * The init() in progress. Concurrent init() calls share it, and `started` is set only once it
+   * succeeds; a stopTracing() made meanwhile waits for it to settle first.
+   */
+  initializing?: Promise<TracerProvider>;
   /** Each provider's shutdown, so stopTracing() and the signal hook shut it down once. */
   providerShutdowns?: WeakMap<TracerProvider, Promise<void>>;
   /** Exit and signal hooks are installed (once per process, across bundles). */
@@ -191,27 +202,109 @@ function rejectUnknownOptions(config: SDKConfig): void {
   }
 }
 
+/**
+ * Initialize tracing.
+ *
+ * Lifecycle (TRC-297):
+ * - Concurrent calls share one setup and resolve to the same, fully configured provider. If that
+ *   setup fails, every caller waiting on it rejects with its error.
+ * - `started` becomes true only after setup succeeds. A failed setup removes the processors it
+ *   added and restores the sampler, client credentials and cost resolver, so a later init()
+ *   runs setup again from the start.
+ * - A call made while stopTracing() is in progress waits for the stop, then initializes afresh.
+ *   stopTracing() called during setup waits for the setup to settle, then stops.
+ * - Once started, init() keeps tracing as it is and applies only this call's governance config.
+ */
 export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
   rejectUnknownOptions(config);
-  // A stopTracing() still running would otherwise leave started=true and hand back the
-  // provider it is shutting down.
-  const stopping = runtimeState().stopping;
-  if (stopping != null) {
-    await stopping.catch(() => undefined);
+  const state = runtimeState();
+  // A stop in progress finishes first; this call then sees its result (started false).
+  while (state.stopping !== undefined) {
+    await state.stopping.catch(() => undefined);
   }
-  if (runtimeState().started) {
+
+  if (state.initializing !== undefined) {
+    const provider = await state.initializing;
+    applyGovernanceConfig(config);
+    return provider;
+  }
+
+  if (state.started) {
     // Tracing stays as it is, but policy checks start afresh (TRC-342): no
     // remembered fail mode, and this call's policyFailMode applies.
     applyGovernanceConfig(config);
     return getTracerProvider();
   }
 
-  runtimeState().started = true;
+  // Set synchronously after the checks above, so a call made while setup awaits shares it.
+  const initializing: Promise<TracerProvider> = setUp(config)
+    .then((provider) => {
+      state.started = true;
+      return provider;
+    })
+    .finally(() => {
+      if (state.initializing === initializing) {
+        state.initializing = undefined;
+      }
+    });
+  state.initializing = initializing;
+  return initializing;
+}
 
+/**
+ * Configure the global provider for init(). On failure, undo what it changed on the provider and
+ * in shared state, then rethrow.
+ */
+async function setUp(config: SDKConfig): Promise<TracerProvider> {
   // Get or create provider. Its own OTel provider creates Traccia spans and
   // carries the sampler; registering it globally is best effort, since OTel
   // keeps the first global provider for the life of the process.
   const provider = getTracerProvider();
+  const previousSampler = provider.getSampler();
+  const previousClientConfig = getClientConfig();
+  // Peek, not getResolver(): that would parse the bundled pricing snapshot just to save it.
+  const previousResolver = peekResolver();
+  // configureGovernance() and configurePrompts() keep a field a call leaves unset, so a failed
+  // attempt's endpoints would otherwise outlive it and apply to a retry with defaults.
+  const previousGovernance = snapshotGovernanceConfig();
+  const previousPrompts = snapshotPromptsConfig();
+  const previousOutboundHttp = snapshotOutboundHttpChecks();
+  const added: ISpanProcessor[] = [];
+  const addProcessor = (processor: ISpanProcessor): void => {
+    provider.addSpanProcessor(processor);
+    added.push(processor);
+  };
+
+  try {
+    return await configureProvider(provider, config, addProcessor);
+  } catch (error) {
+    // Only this attempt's processors: others (evaluate()'s cost processor) may have been added
+    // to the provider meanwhile.
+    for (const processor of added) {
+      provider.removeSpanProcessor(processor);
+    }
+    await Promise.all(
+      added.map((processor) => Promise.resolve().then(() => processor.shutdown()).catch(() => undefined)),
+    );
+    provider.setSampler(previousSampler);
+    if (previousClientConfig) {
+      setClientConfig(previousClientConfig.apiKey, previousClientConfig.endpoint);
+    } else {
+      clearClientConfig();
+    }
+    restoreResolver(previousResolver);
+    restoreGovernanceConfig(previousGovernance);
+    restorePromptsConfig(previousPrompts);
+    restoreOutboundHttpChecks(previousOutboundHttp);
+    throw error;
+  }
+}
+
+async function configureProvider(
+  provider: TracerProvider,
+  config: SDKConfig,
+  addProcessor: (processor: ISpanProcessor) => void,
+): Promise<TracerProvider> {
   const basicProvider = provider.getOtelTracerProvider();
   trace.setGlobalTracerProvider(basicProvider);
   ensureOtelContextManager();
@@ -315,14 +408,8 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
     resourceAttributes['trace.debug'] = true;
   }
 
-  if (config.serviceRole) {
-    const providerAny = basicProvider as unknown as {
-      resource?: { attributes?: Record<string, unknown> };
-    };
-    if (providerAny.resource && providerAny.resource.attributes) {
-      providerAny.resource.attributes['traccia.service_role'] = config.serviceRole;
-    }
-  }
+  // The role reaches spans only through this attempt's exporter resource and enrichment
+  // processor, never the shared OTel provider, so a failed attempt's role cannot outlive it.
 
   // Parent-based head sampling at span creation: unsampled traces get
   // traceFlags 0 and every export processor drops them.
@@ -384,7 +471,7 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
 
   // Add processors
   if (config.enableTokenCounting ?? loadedConfig.instrumentation.enable_token_counting ?? true) {
-    provider.addSpanProcessor(new TokenCountingProcessor());
+    addProcessor(new TokenCountingProcessor());
   }
 
   if (config.enableCostTracking ?? loadedConfig.instrumentation.enable_costs ?? true) {
@@ -398,11 +485,11 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
       pricingGeneratedAt,
       pricingSourceRef: getActiveSourceRef(),
     });
-    provider.addSpanProcessor(costProcessor);
+    addProcessor(costProcessor);
     setResolver(new CostResolver(pricing, pricingSource, pricingGeneratedAt));
   }
 
-  provider.addSpanProcessor(
+  addProcessor(
     new AgentEnrichmentProcessor({
       agentConfigPath: agentConfigPath,
       defaultAgentId: getAgentId(),
@@ -413,7 +500,7 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
   );
 
   const guardrailHeuristics = config.guardrailHeuristics ?? loadedConfig.instrumentation.guardrail_heuristics ?? true;
-  provider.addSpanProcessor(new GuardrailDetectorProcessor({ heuristicsEnabled: guardrailHeuristics }));
+  addProcessor(new GuardrailDetectorProcessor({ heuristicsEnabled: guardrailHeuristics }));
 
   const frameworks = config.compliance?.frameworks || [];
   const euRiskTier =
@@ -421,19 +508,19 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
       ? (config.compliance?.risk_tier)
       : undefined;
   const hipaaEnabled = frameworks.includes("hipaa");
-  provider.addSpanProcessor(new GovernanceEnrichmentProcessor({ euRiskTier, hipaaEnabled }));
+  addProcessor(new GovernanceEnrichmentProcessor({ euRiskTier, hipaaEnabled }));
 
   let redactPii = config.redactPii ?? loadedConfig.instrumentation.redact_pii ?? false;
   if (hipaaEnabled && config.redactPii === undefined && loadedConfig.instrumentation.redact_pii === undefined) {
     redactPii = true;
   }
   if (redactPii) {
-    provider.addSpanProcessor(new RedactionSpanProcessor());
+    addProcessor(new RedactionSpanProcessor());
   }
 
   // Log after enrichment and redaction so span logs never contain unredacted values.
   if (config.enableSpanLogging ?? loadedConfig.logging.enable_span_logging ?? false) {
-    provider.addSpanProcessor(new LoggingSpanProcessor());
+    addProcessor(new LoggingSpanProcessor());
   }
 
   // Add batch processor with exporter
@@ -458,7 +545,7 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
     });
   }
 
-  provider.addSpanProcessor(exportProcessor);
+  addProcessor(exportProcessor);
   const state = runtimeState();
   state.exitExports ??= new WeakMap();
   state.exitExports.set(provider, { exporter, timeoutMs: exitFlushTimeout(config.exitFlushTimeoutMs) });
@@ -517,6 +604,12 @@ export function stopTracing(timeoutMs: number = SHUTDOWN_SETTLE_TIMEOUT_MS): Pro
 }
 
 async function stop(state: TracciaRuntime, timeoutMs: number): Promise<void> {
+  // An init() in progress finishes (or rolls back) first, so the stop below sees a whole
+  // provider and its started flag, never a half-configured one. init() calls made while this
+  // stop runs wait for it, so this cannot wait on an init() that started after it.
+  if (state.initializing !== undefined) {
+    await state.initializing.catch(() => undefined);
+  }
   // Read once: state can change while the settles below wait.
   const provider = state.provider;
   try {
@@ -527,13 +620,19 @@ async function stop(state: TracciaRuntime, timeoutMs: number): Promise<void> {
     // Settle calls still open, so their spans end before the flush below, and let background
     // governance settles reach the server first.
     await settleOpenCalls(timeoutMs).catch(() => undefined);
-    await shutdownProvider(provider);
-    // Tracing is stopped even if a provider was swapped in meanwhile (setTracerProvider()), so
-    // the next init() starts afresh; that provider itself stays in place.
-    state.started = false;
-    if (state.provider === provider) {
-      state.provider = null;
-      state.costProvider = null;
+    try {
+      await shutdownProvider(provider);
+    } finally {
+      // Tracing is stopped even if a provider was swapped in meanwhile (setTracerProvider()), so
+      // the next init() starts afresh; that provider itself stays in place. Also when shutdown
+      // throws (an exporter failing to shut down): its processors have stopped taking spans, so
+      // keeping it as the started provider would let a waiting or later init() return it and
+      // drop every span. The error still reaches the stopTracing() caller.
+      state.started = false;
+      if (state.provider === provider) {
+        state.provider = null;
+        state.costProvider = null;
+      }
     }
   } finally {
     // Only now: the settles above read the init() credentials. (A settle that starts later,
@@ -606,6 +705,12 @@ function installExitHooks(): void {
         await state.stopping;
         return;
       }
+      // An init() setting up again after a stopTracing(): let it finish (or roll back) first, as
+      // stopTracing() does, so the flush below sees a whole provider, never a half-configured one.
+      if (state.initializing !== undefined) {
+        await state.initializing.catch(() => undefined);
+      }
+      // The provider in use now (stopTracing() and a later init() replace the first one).
       const current = state.provider;
       if (!current) {
         return;
