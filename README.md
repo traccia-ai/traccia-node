@@ -191,11 +191,16 @@ The same wrapper runs the other policies, for example:
 
 - [Spend Cap](https://traccia.ai/docs/platform/policies/spend-cap/) stops a model call that would go over your USD budget, or moves it to a cheaper model.
 - [Refund Guard](https://traccia.ai/docs/platform/policies/refund-guard/) stops a refund over your limit. For a middle amount, `govern()` throws `ApprovalPending` and queues the request for a person to approve.
+- [Idempotency Required](https://traccia.ai/docs/platform/policies/idempotency-required/) stops a tool call from running twice, such as a second refund after a timeout. A repeat throws `IdempotencyRepeatError`.
 - [High-Risk Tool](https://traccia.ai/docs/platform/policies/high-risk-tool/) stops a tool you name, such as `delete_account`.
 
 See [all policies](https://traccia.ai/docs/platform/policies/). Each one runs in Observe (log a match), Warn (alert) or Block (stop the call) mode, so you can watch what a policy would stop before you turn it on.
 
 If Traccia can't be reached, the check blocks the call by default. You can let calls through instead under **Settings → Policy Enforcement**, or locally with `init({ policyFailMode: 'open' })`. Without an API key or agent ID, `govern()` throws `GovernanceConfigError` instead of running unchecked. See [Governance in the SDK](https://traccia.ai/docs/sdk/governance/).
+
+To also check plain `fetch()` calls your agent makes (not only governed tools), pass `init({ checkOutboundHttp: true })`. Each redirect hop is checked, so an [Environment Boundary](https://traccia.ai/docs/platform/policies/environment-boundary/) policy can stop an agent outside production from reaching a production URL. Only the SDK's own calls to Traccia skip the check. Your agent's calls to the Traccia host are checked like any other.
+
+An approval is bound to the exact request: method, URL and body. A stream body is checked before it is read, so its bytes can't be bound, and an approval for it is never reused. To retry an approved call, send the body as a string, bytes, Blob or URLSearchParams, not a stream. Each FormData gets its own random multipart boundary, so a retry built from a new FormData needs a new approval.
 
 ### Can't add the SDK? Use the Gateway
 
@@ -216,6 +221,28 @@ Use one or the other for a given call, not both. Guides for the [Vercel AI SDK](
 - **HTTP:** Express and Fastify middleware, `fetch` and axios, with W3C trace context across services
 - **Coding agents, traced without the SDK:** [Claude Code](https://traccia.ai/docs/integrations/claude-code/), [Cursor](https://traccia.ai/docs/integrations/cursor/), [GitHub Copilot](https://traccia.ai/docs/integrations/github-copilot/)
 - **Any OTLP backend:** Grafana Tempo, Jaeger, Zipkin, SigNoz ([exporters](https://traccia.ai/docs/sdk/exporters/))
+
+### HTTP Middleware (Express & Fastify)
+
+`expressMiddleware()` and `fastifyPlugin()` extract incoming W3C `traceparent` / `tracestate` headers and, by default, honor the caller's sampling flag (`traceFlags`). This lets upstream trusted services propagate their sampling decision across service boundaries.
+
+For **public-facing endpoints**, leaving `trustRemoteSampling` at `true` allows external callers to influence whether a request is recorded by sending `traceparent` flags (`01` or `00`). Pass `trustRemoteSampling: false` to keep sampling decisions under your local `sampleRate` / `Sampler` control while preserving trace correlation:
+
+```typescript
+import express from 'express';
+import { expressMiddleware } from '@traccia/sdk';
+
+const app = express();
+app.use(expressMiddleware({ trustRemoteSampling: false }));
+```
+
+```typescript
+import fastify from 'fastify';
+import { fastifyPlugin } from '@traccia/sdk';
+
+const app = fastify();
+app.register(fastifyPlugin({ trustRemoteSampling: false }));
+```
 
 ## What needs an account
 

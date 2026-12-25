@@ -1,3 +1,5 @@
+import type { Span as OTelSpan } from '@opentelemetry/api';
+
 /**
  * Core types and interfaces for the tracing SDK.
  */
@@ -50,6 +52,10 @@ export interface ISpan {
   end(): void;
   recordException(error: Error, attributes?: Record<string, unknown>): void;
   isRecording(): boolean;
+  otelSpan?: OTelSpan;
+  isRemoteParent?: boolean;
+  isLocalRoot?: boolean;
+  localRootSpanId?: string;
 }
 
 /**
@@ -62,6 +68,7 @@ export interface ITracer {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): ISpan;
 
@@ -71,6 +78,8 @@ export interface ITracer {
     options?: {
       attributes?: Record<string, unknown>;
       parent?: ISpan | null;
+      parentContext?: ISpanContext | null;
+      trustRemoteSampling?: boolean;
     }
   ): Promise<T> | T;
 }
@@ -91,6 +100,13 @@ export interface ISpanProcessor {
 export interface ISpanExporter {
   export(spans: ISpan[]): Promise<boolean> | boolean;
   shutdown(): Promise<void> | void;
+  /**
+   * Optional. Called when the process is exiting without stopTracing(): finish or give up
+   * every export (and its retries) by `deadline` (epoch ms), releasing its sockets and timers,
+   * so a stuck export cannot hold the process open. The SDK's own exporters implement it; a
+   * custom exporter without it is waited for on its own timeouts.
+   */
+  setExportDeadline?(deadline: number): void;
 }
 
 /**
@@ -121,10 +137,20 @@ export interface SDKConfig {
   maxQueueSize?: number;
   maxExportBatchSize?: number;
   scheduleDelayMs?: number;
+  /** Rate limit on exported spans; spans over it are dropped. Unset or 0: no limit. Also `TRACCIA_MAX_SPANS_PER_SECOND`. */
+  maxSpansPerSecond?: number;
+  /** How long a span over the rate limit waits for capacity before it is dropped (default 100). Also `TRACCIA_MAX_BLOCK_MS`. */
+  maxBlockMs?: number;
   enableConsoleExporter?: boolean;
   enableFileExporter?: boolean;
   fileExporterPath?: string;
   resetTraceFile?: boolean;
+  /**
+   * How long exporting may take when the process ends without stopTracing() (natural exit, or
+   * a SIGINT/SIGTERM the app does not handle), in ms. Default 5000. The app's own exit work is
+   * never cut short by it.
+   */
+  exitFlushTimeoutMs?: number;
   useOtlp?: boolean;
   enableTokenCounting?: boolean;
   enableCostTracking?: boolean;
@@ -167,6 +193,13 @@ export interface SDKConfig {
    * key, a block, a deny or a configuration error.
    */
   policyFailMode?: 'open' | 'closed';
+  /**
+   * Check every fetch() an agent sends inside govern(), and each redirect hop,
+   * against your policies before it is sent, so an Environment Boundary policy can
+   * stop an agent outside production from calling a production URL. Default off;
+   * also TRACCIA_CHECK_OUTBOUND_HTTP=1.
+   */
+  checkOutboundHttp?: boolean;
   /** Client cache TTL for loadPrompt in seconds (default 60). */
   promptCacheTtlS?: number;
   /**

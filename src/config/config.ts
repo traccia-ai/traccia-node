@@ -49,6 +49,9 @@ export interface RuntimeConfig {
   user_id?: string;
   tenant_id?: string;
   project_id?: string;
+  agent_id?: string;
+  agent_name?: string;
+  env?: string;
 }
 
 export interface LoggingConfig {
@@ -76,7 +79,8 @@ export const ENV_VAR_MAPPING: { [key: string]: string[] } = {
   'tracing.endpoint': ['TRACCIA_ENDPOINT', 'AGENT_DASHBOARD_ENDPOINT'],
   'tracing.sample_rate': ['TRACCIA_SAMPLE_RATE', 'AGENT_DASHBOARD_SAMPLE_RATE'],
   'tracing.use_otlp': ['TRACCIA_USE_OTLP'],
-  'tracing.service_name': ['TRACCIA_SERVICE_NAME', 'TRACCIA_AGENT_NAME', 'OTEL_SERVICE_NAME'],
+  // OTEL_SERVICE_NAME, then TRACCIA_AGENT_NAME, then TRACCIA_SERVICE_NAME (the order before TRC-296).
+  'tracing.service_name': ['OTEL_SERVICE_NAME', 'TRACCIA_AGENT_NAME', 'TRACCIA_SERVICE_NAME'],
   'exporters.enable_console': ['TRACCIA_ENABLE_CONSOLE'],
   'exporters.enable_file': ['TRACCIA_ENABLE_FILE'],
   'exporters.file_exporter_path': ['TRACCIA_FILE_PATH'],
@@ -89,7 +93,141 @@ export const ENV_VAR_MAPPING: { [key: string]: string[] } = {
   'metrics.enable_metrics': ['TRACCIA_ENABLE_METRICS'],
   'metrics.metrics_endpoint': ['TRACCIA_METRICS_ENDPOINT'],
   'metrics.metrics_sample_rate': ['TRACCIA_METRICS_SAMPLE_RATE'],
+  'rate_limiting.max_spans_per_second': ['TRACCIA_MAX_SPANS_PER_SECOND'],
+  'rate_limiting.max_block_ms': ['TRACCIA_MAX_BLOCK_MS'],
+  'runtime.session_id': ['TRACCIA_SESSION_ID'],
+  'runtime.user_id': ['TRACCIA_USER_ID'],
+  'runtime.tenant_id': ['TRACCIA_TENANT_ID'],
+  'runtime.project_id': ['TRACCIA_PROJECT_ID', 'TRACCIA_PROJECT'], // TRACCIA_PROJECT: legacy alias, as in the Python SDK
+  'runtime.agent_id': ['TRACCIA_AGENT_ID', 'AGENT_DASHBOARD_AGENT_ID'],
+  'runtime.agent_name': ['TRACCIA_AGENT_NAME', 'AGENT_DASHBOARD_AGENT_NAME'],
+  'runtime.env': ['TRACCIA_ENV', 'AGENT_DASHBOARD_ENV'],
 };
+
+/**
+ * Every key traccia.toml may set, as the Python SDK's schema defines them, so one file serves both
+ * SDKs. Anything else is named in a warning and ignored; [governance] is free-form.
+ */
+const KNOWN_FILE_KEYS: { [section: string]: string[] | '*' } = {
+  tracing: ['api_key', 'endpoint', 'sample_rate', 'auto_start_trace', 'auto_trace_name', 'use_otlp', 'service_name'],
+  exporters: ['enable_console', 'enable_file', 'file_exporter_path', 'reset_trace_file'],
+  instrumentation: [
+    'enable_patching', 'enable_token_counting', 'enable_costs', 'auto_instrument_tools', 'max_tool_spans',
+    'max_span_depth', 'openai_agents', 'crewai', 'guardrail_heuristics', 'redact_pii',
+  ],
+  rate_limiting: ['max_spans_per_second', 'max_queue_size', 'max_block_ms', 'max_export_batch_size', 'schedule_delay_millis'],
+  metrics: ['enable_metrics', 'metrics_endpoint', 'metrics_sample_rate'],
+  runtime: ['session_id', 'user_id', 'tenant_id', 'project_id', 'agent_id', 'agent_name', 'env'],
+  logging: ['debug', 'enable_span_logging'],
+  advanced: ['attr_truncation_limit'],
+  governance: '*',
+};
+
+// Warnings already logged: init(), governance and client credentials each load the same file.
+const warnedUnknownKeys = new Set<string>();
+
+/** Warns once per file and key list, naming every key of the parsed file that no SDK reads. */
+function warnUnknownFileKeys(parsed: Record<string, unknown>, configPath: string): void {
+  const unknown: string[] = [];
+  for (const [section, value] of Object.entries(parsed)) {
+    const known = KNOWN_FILE_KEYS[section];
+    if (known === undefined) {
+      unknown.push(section);
+    } else if (known !== '*' && isPlainObject(value)) {
+      unknown.push(...Object.keys(value).filter((key) => !known.includes(key)).map((key) => `${section}.${key}`));
+    }
+  }
+  const message = `⚠️ Ignoring unknown keys in ${configPath}: ${unknown.join(', ')}`;
+  if (unknown.length > 0 && !warnedUnknownKeys.has(message)) {
+    warnedUnknownKeys.add(message);
+    console.warn(message);
+  }
+}
+
+/** How each environment value is parsed; keys not listed are strings. */
+const ENV_VAR_TYPES: { [key: string]: 'boolean' | 'number' } = {
+  'tracing.sample_rate': 'number',
+  'tracing.use_otlp': 'boolean',
+  'exporters.enable_console': 'boolean',
+  'exporters.enable_file': 'boolean',
+  'instrumentation.enable_token_counting': 'boolean',
+  'instrumentation.enable_costs': 'boolean',
+  'instrumentation.guardrail_heuristics': 'boolean',
+  'instrumentation.redact_pii': 'boolean',
+  'logging.debug': 'boolean',
+  'logging.enable_span_logging': 'boolean',
+  'metrics.enable_metrics': 'boolean',
+  'metrics.metrics_sample_rate': 'number',
+  'rate_limiting.max_spans_per_second': 'number',
+  'rate_limiting.max_block_ms': 'number',
+};
+
+// Strings traccia.toml may use for a boolean, as the Python SDK (pydantic) reads them.
+const TRUE_STRINGS = new Set(['1', 'on', 't', 'true', 'y', 'yes']);
+const FALSE_STRINGS = new Set(['0', 'off', 'f', 'false', 'n', 'no']);
+
+/** A number written as text, or undefined when it is not one (Number('') would read as 0). */
+function parseNumber(text: string): number | undefined {
+  const trimmed = text.trim();
+  const value = trimmed === '' ? NaN : Number(trimmed);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * traccia.toml booleans and numbers written as strings (booleans also as 0/1) become real
+ * booleans and numbers, as in the Python SDK. Without this, enable_console = "false" would turn
+ * console export on (a non-empty string is truthy) and sample_rate = "0.5" would be ignored. A
+ * value that is neither is dropped, so the option keeps its default.
+ */
+function normalizeFileValues(config: Record<string, unknown>, defaults: TracciaConfig): void {
+  const types = new Map(Object.entries(ENV_VAR_TYPES));
+  for (const [section, values] of Object.entries(defaults)) {
+    for (const [key, value] of Object.entries(values as Record<string, unknown>)) {
+      if (typeof value === 'boolean') types.set(`${section}.${key}`, 'boolean');
+      if (typeof value === 'number') types.set(`${section}.${key}`, 'number');
+    }
+  }
+  for (const [dotted, type] of types) {
+    const [section, key] = dotted.split('.');
+    const values = config[section];
+    if (!isPlainObject(values) || !(key in values) || typeof values[key] === type) {
+      continue;
+    }
+    const raw = values[key];
+    if (type === 'number') {
+      const parsed = typeof raw === 'string' ? parseNumber(raw) : undefined;
+      if (parsed !== undefined) {
+        values[key] = parsed;
+        continue;
+      }
+    }
+    const text = typeof raw === 'string' ? raw.trim().toLowerCase() : typeof raw === 'number' ? String(raw) : undefined;
+    if (type === 'boolean' && text !== undefined && TRUE_STRINGS.has(text)) {
+      values[key] = true;
+    } else if (type === 'boolean' && text !== undefined && FALSE_STRINGS.has(text)) {
+      values[key] = false;
+    } else {
+      const expected = type === 'boolean' ? 'true or false' : 'a number';
+      console.error(`❌ traccia.toml ${dotted} must be ${expected}, got ${JSON.stringify(raw)}; using the default.`);
+      const fallback = (defaults as unknown as Record<string, Record<string, unknown>>)[section]?.[key];
+      if (fallback === undefined) delete values[key];
+      else values[key] = fallback;
+    }
+  }
+}
+
+/** An environment value as its option's type; undefined when a number does not parse. */
+function parseEnvValue(configKey: string, value: string): string | number | boolean | undefined {
+  switch (ENV_VAR_TYPES[configKey]) {
+    case 'boolean':
+      // The strings a traccia.toml boolean accepts as true; anything else is false.
+      return TRUE_STRINGS.has(value.trim().toLowerCase());
+    case 'number':
+      return parseNumber(value);
+    default:
+      return value;
+  }
+}
 
 export function loadConfig(configFile?: string): TracciaConfig {
   const defaultConfig: TracciaConfig = {
@@ -139,39 +277,51 @@ export function loadConfig(configFile?: string): TracciaConfig {
   if (configPath) {
     try {
       const fileContent = fs.readFileSync(configPath, 'utf-8');
-      const parsedToml = toml.parse(fileContent) as Partial<TracciaConfig>;
-      config = {
-        ...defaultConfig,
-        ...parsedToml,
-      };
+      const parsedToml = toml.parse(fileContent) as Record<string, unknown>;
+      warnUnknownFileKeys(parsedToml, configPath);
+      // Merge each section onto its defaults, so a section that sets some keys keeps the rest.
+      const merged: Record<string, unknown> = { ...defaultConfig };
+      for (const [section, value] of Object.entries(parsedToml)) {
+        const base = merged[section];
+        merged[section] =
+          isPlainObject(base) && isPlainObject(value) ? { ...base, ...value } : value;
+      }
+      normalizeFileValues(merged, defaultConfig);
+      config = merged as unknown as TracciaConfig;
     } catch (error) {
       console.error(`❌ Error reading or parsing config file: ${error}`);
     }
   }
 
-  // Override with environment variables
+  // Override with environment variables. Of a key's aliases, the first one set wins.
   for (const [configKey, envVars] of Object.entries(ENV_VAR_MAPPING)) {
-    for (const envVar of envVars) {
-      if (process.env[envVar]) {
-        const value = process.env[envVar];
-        const keys = configKey.split('.');
-        let current = config as unknown as Record<string, unknown>;
-        for (let i = 0; i < keys.length - 1; i++) {
-          current = current[keys[i]] as Record<string, unknown>;
-        }
-        const lastKey = keys[keys.length - 1];
-        if (typeof current[lastKey] === 'boolean') {
-          current[lastKey] = value === 'true';
-        } else if (typeof current[lastKey] === 'number') {
-          current[lastKey] = parseFloat(value);
-        } else {
-          current[lastKey] = value;
-        }
-      }
+    const envVar = envVars.find((name) => process.env[name]);
+    const raw = envVar === undefined ? undefined : process.env[envVar];
+    if (raw === undefined) {
+      continue;
     }
+    const value = parseEnvValue(configKey, raw);
+    if (value === undefined) {
+      // Not applied, so the config file's value or the default stays (an explicit init() value wins anyway).
+      console.error(`❌ ${envVar} must be a number, got ${JSON.stringify(raw)}; ignoring it.`);
+      continue;
+    }
+    const keys = configKey.split('.');
+    let current = config as unknown as Record<string, unknown>;
+    for (let i = 0; i < keys.length - 1; i++) {
+      if (!isPlainObject(current[keys[i]])) {
+        current[keys[i]] = {};
+      }
+      current = current[keys[i]] as Record<string, unknown>;
+    }
+    current[keys[keys.length - 1]] = value;
   }
 
   return config;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function findConfigFile(): string | undefined {

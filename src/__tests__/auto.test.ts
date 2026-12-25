@@ -1,4 +1,4 @@
-import { startTracing, runWithAutoTrace, stopTracing, initSDK, getTracer } from '../auto';
+import { startTracing, runWithAutoTrace, stopTracing, initSDK, getTracer, isTracciaEndpoint } from '../auto';
 import { OtlpExporter } from '../exporter/otlp-exporter';
 import { HttpExporter } from '../exporter/http-exporter';
 import { ConsoleExporter } from '../exporter/console-exporter';
@@ -26,6 +26,7 @@ jest.mock('../config/config', () => ({
         exporters: { enable_console: false },
         instrumentation: { enable_patching: false },
         rate_limiting: {},
+        runtime: {},
         logging: {},
         advanced: {},
     }),
@@ -49,6 +50,67 @@ describe('Auto Instrumentation', () => {
         await startTracing({ apiKey: 'test', useOtlp: false });
         expect(OtlpExporter).not.toHaveBeenCalled();
         expect(HttpExporter).toHaveBeenCalled();
+    });
+
+    describe('with no API key', () => {
+        let warn: jest.SpyInstance;
+        const savedEnv: Record<string, string | undefined> = {};
+        const CRED_ENV = ['TRACCIA_API_KEY', 'TRACCIA_ENDPOINT', 'AGENT_DASHBOARD_API_KEY', 'AGENT_DASHBOARD_ENDPOINT'];
+
+        beforeEach(() => {
+            for (const name of CRED_ENV) {
+                savedEnv[name] = process.env[name];
+                delete process.env[name];
+            }
+            warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        });
+
+        afterEach(() => {
+            warn.mockRestore();
+            for (const name of CRED_ENV) {
+                if (savedEnv[name] !== undefined) process.env[name] = savedEnv[name];
+            }
+        });
+
+        it('sends nothing to Traccia and keeps the console exporter', async () => {
+            await startTracing({ enableConsoleExporter: true, loadEnv: false });
+            expect(OtlpExporter).not.toHaveBeenCalled();
+            expect(HttpExporter).not.toHaveBeenCalled();
+            expect(ConsoleExporter).toHaveBeenCalled();
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining('no API key set'));
+        });
+
+        it('sends nothing to Traccia when useOtlp is false', async () => {
+            await startTracing({ useOtlp: false, loadEnv: false });
+            expect(OtlpExporter).not.toHaveBeenCalled();
+            expect(HttpExporter).not.toHaveBeenCalled();
+        });
+
+        it('sends nothing to an explicit Traccia endpoint', async () => {
+            await startTracing({ endpoint: 'https://api.traccia.ai/v2/traces', loadEnv: false });
+            expect(OtlpExporter).not.toHaveBeenCalled();
+        });
+
+        it('still exports to a custom endpoint', async () => {
+            await startTracing({ endpoint: 'http://localhost:4318/v1/traces', loadEnv: false });
+            expect(OtlpExporter).toHaveBeenCalledWith(
+                expect.objectContaining({ endpoint: 'http://localhost:4318/v1/traces' }),
+            );
+            expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('no API key set'));
+        });
+    });
+
+    it.each([
+        [undefined, true],
+        ['', true],
+        ['https://api.traccia.ai/v2/traces', true],
+        ['https://traccia.ai/v2/traces', true],
+        ['http://localhost:4318/v1/traces', false],
+        ['https://traccia.ai.example.com/v1/traces', false],
+        ['https://nottraccia.ai/v1/traces', false],
+        ['not a url', false],
+    ])('isTracciaEndpoint(%p) is %p', (url, expected) => {
+        expect(isTracciaEndpoint(url)).toBe(expected);
     });
 
     it('should use custom exporter if provided', async () => {

@@ -4,6 +4,7 @@
 
 import axios, { AxiosInstance } from 'axios';
 import { resolveClientCredentials } from '../config/client-config';
+import { asSdkTraffic } from '../context/sdk-traffic';
 import { DEFAULT_ENDPOINT } from '../exporter/http-exporter';
 import { getTracer } from '../auto';
 import { ISpan } from '../types';
@@ -111,12 +112,14 @@ export async function fetchPromptRuntime(
       } catch { /* relative */ }
     }
     try {
-      const resp = await httpClient.get(url, {
-        params,
-        headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-        timeout: opts?.timeout ?? 5000,
-        validateStatus: () => true,
-      });
+      const resp = await asSdkTraffic(() =>
+        httpClient.get(url, {
+          params,
+          headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+          timeout: opts?.timeout ?? 5000,
+          validateStatus: () => true,
+        }),
+      );
       if (span) span.setAttribute('http.status_code', resp.status);
       if (resp.status === 404) {
         throw new PromptFetchError(`Prompt '${name}' not found`);

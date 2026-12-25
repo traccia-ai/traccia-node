@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { InMemoryMetricExporter, MeterProvider } from '@opentelemetry/sdk-metrics';
 import { metrics as otelMetrics } from '@opentelemetry/api';
-import { init, stopTracing, forceFlush } from '../auto';
+import { init, stopTracing, forceFlush, getTracer, runtimeState } from '../auto';
 import { getMetricsRecorder, recordCounter, recordHistogram, recordLlmMetrics } from '../metrics/recorder';
 import { wrapOpenAICreate } from '../instrumentation/openai';
 import { wrapAnthropicCreate } from '../instrumentation/anthropic';
@@ -685,6 +685,105 @@ describe('Metrics initialization and provider wiring (TRC-305)', () => {
     expect(resAttrs['project.id']).toBeUndefined();
     expect(resAttrs['trace.debug']).toBeUndefined();
     expect(resAttrs['custom.trace.only']).toBeUndefined();
+  });
+
+  it('shares one deadline between trace and metrics flushes when trace export uses most of the budget', async () => {
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const pendingResolvers: Array<() => void> = [];
+    const settlePending = (): void => {
+      timers.splice(0).forEach(clearTimeout);
+      pendingResolvers.splice(0).forEach((cb) => cb());
+    };
+    const wait = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        const done = (): void => {
+          const idx = pendingResolvers.indexOf(done);
+          if (idx !== -1) pendingResolvers.splice(idx, 1);
+          resolve();
+        };
+        pendingResolvers.push(done);
+        timers.push(setTimeout(done, ms));
+      });
+
+    let traceExportCount = 0;
+    const slowTraceExporter = {
+      async export(spans: unknown[]): Promise<boolean> {
+        if (spans.length > 0) {
+          traceExportCount += spans.length;
+          await wait(140);
+        }
+        return true;
+      },
+      async shutdown(): Promise<void> {
+        settlePending();
+      },
+    };
+
+    const slowMetricExporter = {
+      export(_metrics: unknown, resultCallback: (result: { code: number }) => void): void {
+        const done = (): void => {
+          const idx = pendingResolvers.indexOf(done);
+          if (idx !== -1) pendingResolvers.splice(idx, 1);
+          resultCallback({ code: 0 });
+        };
+        pendingResolvers.push(done);
+        timers.push(setTimeout(done, 300));
+      },
+      async forceFlush(): Promise<void> {},
+      async shutdown(): Promise<void> {
+        settlePending();
+      },
+    };
+
+    try {
+      await init({
+        apiKey: 'test-key',
+        endpoint: 'https://api.traccia.ai/v2/traces',
+        exporter: slowTraceExporter as never,
+        metricExporter: slowMetricExporter as never,
+        scheduleDelayMs: 60000,
+        loadEnv: false,
+      });
+
+      const meterProvider = runtimeState().meterProvider!;
+      const meterFlushSpy = jest.spyOn(meterProvider, 'forceFlush');
+
+      const span = getTracer('deadline-test').startSpan('slow-export-span');
+      span.end();
+      recordCounter('deadline.test.counter', 1);
+
+      const budgetMs = 220;
+      const start = Date.now();
+      await forceFlush(budgetMs);
+      const elapsed = Date.now() - start;
+
+      expect(traceExportCount).toBeGreaterThan(0);
+      expect(meterFlushSpy).toHaveBeenCalledTimes(1);
+      const arg = meterFlushSpy.mock.calls[0][0] as { timeoutMillis?: number } | undefined;
+      expect(arg?.timeoutMillis).toBeDefined();
+      expect(arg!.timeoutMillis!).toBeGreaterThan(0);
+      expect(arg!.timeoutMillis!).toBeLessThan(budgetMs - 100);
+      expect(elapsed).toBeLessThan(300);
+
+      meterFlushSpy.mockClear();
+      await forceFlush(0);
+      expect(meterFlushSpy).not.toHaveBeenCalled();
+
+      const exhaustSpan = getTracer('deadline-test').startSpan('budget-exhausting-span');
+      exhaustSpan.end();
+
+      const tightStart = Date.now();
+      await forceFlush(60);
+      const tightElapsed = Date.now() - tightStart;
+
+      expect(tightElapsed).toBeLessThan(130);
+      if (meterFlushSpy.mock.calls.length > 0) {
+        const tightArg = meterFlushSpy.mock.calls[0][0] as { timeoutMillis?: number } | undefined;
+        expect(tightArg?.timeoutMillis ?? 0).toBeLessThanOrEqual(5);
+      }
+    } finally {
+      settlePending();
+    }
   });
 });
 
