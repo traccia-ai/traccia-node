@@ -17,6 +17,7 @@ jest.mock('../config/config', () => ({
     exporters: { enable_console: false },
     instrumentation: { enable_patching: true, enable_costs: false },
     rate_limiting: {},
+    runtime: {},
     logging: {},
     advanced: {},
   }),

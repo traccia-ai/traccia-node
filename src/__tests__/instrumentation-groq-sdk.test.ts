@@ -30,6 +30,8 @@ interface Scenario {
   aborted: boolean[];
   checks: number;
   settles: Array<Record<string, unknown>>;
+  settleReservationIds: Array<string | undefined>;
+  issuedReservationIds: string[];
   spans: Array<{ ended: number; vendor: string; status?: SpanStatus }>;
 }
 interface Run {
@@ -89,6 +91,18 @@ describe.each(['esm', 'cjs'] as const)('real groq-sdk loaded as %s', (mode) => {
   beforeAll(() => {
     run = runFixture(mode);
   }, 60000);
+
+  it('every settle, in every scenario, sends a reservation id its check returned, once', () => {
+    // Success, release, estimate, abort, garbage-collected and shutdown settles alike.
+    const scenarios = Object.entries(run.results);
+    expect(scenarios.some(([, r]) => r.settleReservationIds.length > 0)).toBe(true);
+    for (const [name, result] of scenarios) {
+      for (const id of result.settleReservationIds) {
+        expect({ name, id, issued: result.issuedReservationIds.includes(id as string) }).toEqual({ name, id, issued: true });
+      }
+      expect(new Set(result.settleReservationIds).size).toBe(result.settleReservationIds.length);
+    }
+  });
 
   it('patches both builds of groq-sdk', () => {
     expect(run.patchGroq).toBe(true);

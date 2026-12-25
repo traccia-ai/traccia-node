@@ -31,6 +31,7 @@ function baseConfig(sampleRate?: number) {
     exporters: {},
     instrumentation: { enable_patching: false },
     rate_limiting: {},
+    runtime: {},
     logging: {},
     advanced: {},
   };

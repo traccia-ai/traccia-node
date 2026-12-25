@@ -40,6 +40,7 @@ export class HttpExporter implements ISpanExporter {
   private maxRetries: number;
   private backoffBase: number;
   private backoffJitter: number;
+  private deadline?: number;
 
   constructor(options: HttpExporterOptions = {}) {
     this.endpoint = options.endpoint || DEFAULT_ENDPOINT;
@@ -62,8 +63,13 @@ export class HttpExporter implements ISpanExporter {
     const headers = this.getHeaders();
 
     for (let attempt = 0; attempt < this.maxRetries; attempt++) {
+      const timeout = this.remaining(this.timeout);
+      if (timeout <= 0) {
+        return false;
+      }
+      let retry: boolean;
       try {
-        const status = await this.sendRequest(payload, headers);
+        const status = await this.sendRequest(payload, headers, timeout);
 
         if (status >= 200 && status < 300) {
           return true;
@@ -72,19 +78,32 @@ export class HttpExporter implements ISpanExporter {
         if (!TRANSIENT_STATUS_CODES.has(status)) {
           return false;
         }
-
-        const backoff = this.computeBackoff(attempt);
-        await this.sleep(backoff);
+        retry = true;
       } catch {
         // Treat transport errors as transient
-        if (attempt < this.maxRetries - 1) {
-          const backoff = this.computeBackoff(attempt);
-          await this.sleep(backoff);
+        retry = attempt < this.maxRetries - 1;
+      }
+      if (retry) {
+        const backoff = this.computeBackoff(attempt);
+        // A retry that would start after the deadline is not waited for.
+        if (backoff >= this.remaining(Infinity)) {
+          return false;
         }
+        await this.sleep(backoff);
       }
     }
 
     return false;
+  }
+
+  /** See ISpanExporter.setExportDeadline: each request and retry wait is cut to fit it. */
+  setExportDeadline(deadline: number): void {
+    this.deadline = deadline;
+  }
+
+  /** `limit`, or less if the export deadline is nearer. */
+  private remaining(limit: number): number {
+    return this.deadline === undefined ? limit : Math.min(limit, this.deadline - Date.now());
   }
 
   /**
@@ -176,7 +195,7 @@ export class HttpExporter implements ISpanExporter {
   /**
    * Send HTTP request.
    */
-  private sendRequest(payload: string, headers: Record<string, string>): Promise<number> {
+  private sendRequest(payload: string, headers: Record<string, string>, timeout: number): Promise<number> {
     return new Promise((resolve, reject) => {
       const url = new URL(this.endpoint);
       const isHttps = url.protocol === 'https:';
@@ -191,7 +210,7 @@ export class HttpExporter implements ISpanExporter {
           ...headers,
           'Content-Length': Buffer.byteLength(payload),
         },
-        timeout: this.timeout,
+        timeout,
       };
 
       const request = client.request(options, (response) => {
