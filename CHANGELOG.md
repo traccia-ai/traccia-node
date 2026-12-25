@@ -7,10 +7,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- `init({ exitFlushTimeoutMs })` sets how long exporting may take when the process ends without `stopTracing()` (default 5000 ms). Exporters can implement the optional `setExportDeadline(deadline)` to be bounded by it; the SDK's OTLP and HTTP exporters do
+
+### Fixed
+- Spans are exported when a process ends without calling `stopTracing()`. A script or job that finished normally exited before the 5-second batch timer fired, so its spans were lost; the SDK now flushes and shuts down on `beforeExit`. The SDK's exporter ends that export, retries included, within `exitFlushTimeoutMs`, so an unreachable endpoint cannot hold the process open; the SDK never calls `process.exit()`, so the app's own `beforeExit` work still finishes and the process exits with its `process.exitCode`. A custom exporter without `setExportDeadline()` is waited for on its own timeouts. On SIGINT/SIGTERM it flushes (for up to `exitFlushTimeoutMs`, or until a second signal) and then terminates by that signal, unless the app has its own handler for it, which then decides when to exit and keeps tracing open for spans made while it drains. That ownership lasts for that shutdown only: after the app removes its handler, the next signal terminates again. The SDK checks for the app's handlers when the signal arrives, so a `process.once()` handler counts too, but a second signal after it has fired terminates the process, as it would without the SDK. Before, the SDK's signal handler kept the process running after the flush. Concurrent `stopTracing()` calls tear down once, and the exit hooks act on the current provider after a `stopTracing()` and a new `init()`. `process.exit()` and frozen serverless runtimes skip `beforeExit`, so those apps still need to `await stopTracing()`
+- `init()` called again while a first `init()` is still setting up now waits for it and returns the fully configured provider, instead of one with only some of its span processors (no exporter yet). `isTracingStarted()` is true only once setup has finished
+- A failed `init()` (for example a pricing or config error) no longer leaves the SDK marked as started with a partial provider that every later `init()` returned. The processors it added are removed and shut down, its sampler, client credentials, cost resolver, governance overrides (`statusCheckEndpoint`, `postBlockEndpoint`, `statusCacheTtlSeconds`, `policyFailMode`) and prompt settings are restored, so a retry with defaults no longer uses the failed attempt's endpoints, and the next `init()` sets up again. Calls waiting on the failed setup reject with its error
+- `init()` called while `stopTracing()` is in progress waits for the stop and starts a fresh provider, instead of returning the one being shut down. `stopTracing()`, or the SIGTERM/SIGINT hook, called while `init()` is setting up waits for it to finish, then stops
+- A `stopTracing()` whose shutdown fails (for example an exporter throwing on shutdown) still clears the stopped provider and marks tracing stopped, then rejects with the error. Before, the SDK stayed marked as started, and the next `init()` returned the stopped provider, which dropped every span
+
+## [0.1.24] - 2026-12-23
+
+### Added
 - `init({ checkOutboundHttp: true })` (or `TRACCIA_CHECK_OUTBOUND_HTTP=1`) checks every `fetch()` sent inside `govern()` against your policies before it is sent, so an Environment Boundary policy can stop an agent outside production from calling a production URL. Each redirect hop is checked: redirects are followed hop by hop, and credentials are not forwarded to another origin. A request with `redirect: 'manual'` or `'error'` is checked once. A deny throws `AgentBlockedError` and a held approval `ApprovalPending` before anything is sent. The SDK's own requests to Traccia (policy checks, settle, OTLP export, prompt and eval runtime) are not checked; your code's requests are, even to the Traccia host. Off by default
+
+### Changed
+- After a policy check, the SDK sends the check's `reservation_id` back when it settles the call, so Traccia adjusts the reservation that check made
 
 ### Fixed
 - With no API key, `init()` no longer sends spans to Traccia. Before, it posted them to `https://api.traccia.ai` with no `Authorization` header (also with `useOtlp: false`), so prompt and completion text left the machine and the export failed. Now traces stay local (console or file exporter, if enabled) and one warning says how to set `TRACCIA_API_KEY`. A custom endpoint, such as a local collector or Jaeger, still gets spans without a key
+- A `maxSpansPerSecond` below 1 no longer drops every span
 
 ## [0.1.23] - 2026-12-18
 
@@ -42,10 +58,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - A governance settle uses the API key, endpoint and agent its policy check used. A call settled during or after `stopTracing()`, which clears the `init()` credentials, is no longer skipped when those were the only credentials
 - The agent enricher prices a span the cost processor left unpriced with the span's `llm.vendor` and cached input tokens, as the cost processor does, so a Groq span is never priced at another provider's rate
-- `init()` called again while a first `init()` is still setting up now waits for it and returns the fully configured provider, instead of one with only some of its span processors (no exporter yet). `isTracingStarted()` is true only once setup has finished
-- A failed `init()` (for example a pricing or config error) no longer leaves the SDK marked as started with a partial provider that every later `init()` returned. The processors it added are removed and shut down, its sampler, client credentials, cost resolver, governance overrides (`statusCheckEndpoint`, `postBlockEndpoint`, `statusCacheTtlSeconds`, `policyFailMode`) and prompt settings are restored, so a retry with defaults no longer uses the failed attempt's endpoints, and the next `init()` sets up again. Calls waiting on the failed setup reject with its error
-- `init()` called while `stopTracing()` is in progress waits for the stop and starts a fresh provider, instead of returning the one being shut down. `stopTracing()`, or the SIGTERM/SIGINT hook, called while `init()` is setting up waits for it to finish, then stops
-- A `stopTracing()` whose shutdown fails (for example an exporter throwing on shutdown) still clears the stopped provider and marks tracing stopped, then rejects with the error. Before, the SDK stayed marked as started, and the next `init()` returned the stopped provider, which dropped every span
 
 ## [0.1.21] - 2026-11-21
 

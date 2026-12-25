@@ -45,6 +45,7 @@ function baseLoadedConfig(): ReturnType<typeof loadConfig> {
     exporters: { enable_console: false },
     instrumentation: { enable_patching: false },
     rate_limiting: {},
+    runtime: {},
     logging: {},
     advanced: {},
   } as unknown as ReturnType<typeof loadConfig>;
@@ -88,16 +89,20 @@ async function flush(): Promise<void> {
 /** Processors a clean, successful init() adds with these settings. */
 let expectedProcessorCount: number;
 /** The SIGTERM/SIGINT listener init() registers. */
-let signalHook: () => Promise<void>;
+let signalHook: (signal: NodeJS.Signals) => Promise<void>;
+// The app's own SIGTERM handler: with one, the app owns termination, so the hook flushes and
+// never re-raises the signal (which would end this test process).
+const appSignalHandler = (): void => undefined;
 
 beforeAll(async () => {
+  process.on('SIGTERM', appSignalHandler);
   mockLoadConfig.mockReturnValue(baseLoadedConfig());
   mockLoadPricing.mockResolvedValue(PRICING_OK);
   const before = process.listeners('SIGTERM');
   const provider = await init(cfg());
   const added = process.listeners('SIGTERM').filter((l) => !before.includes(l));
   expect(added).toHaveLength(1);
-  signalHook = added[0] as () => Promise<void>;
+  signalHook = added[0] as (signal: NodeJS.Signals) => Promise<void>;
   expectedProcessorCount = processorsOf(provider).length;
   await stopTracing();
 });
@@ -126,6 +131,7 @@ afterEach(async () => {
 
 afterAll(async () => {
   await stopTracing();
+  process.removeListener('SIGTERM', appSignalHandler);
 });
 
 describe('TRC-297 init lifecycle', () => {
@@ -389,7 +395,7 @@ describe('TRC-297 init lifecycle', () => {
       expect(runtimeState().provider).toBeNull();
     });
 
-    it('the SIGTERM/SIGINT hook during setup waits for it, then shuts the whole provider down', async () => {
+    it('the SIGTERM/SIGINT hook during setup waits for it, then flushes the whole provider', async () => {
       const exporter = fakeExporter();
       const pricing = deferred<typeof PRICING_OK>();
       mockLoadPricing.mockReturnValueOnce(pricing.promise);
@@ -397,20 +403,28 @@ describe('TRC-297 init lifecycle', () => {
       const starting = init(cfg({ exporter }));
       await flush();
       const provider = runtimeState().provider!;
+      let processorsAtFlush = -1;
+      const forceFlush = jest.spyOn(provider, 'forceFlush').mockImplementation(async () => {
+        processorsAtFlush = processorsOf(provider).length;
+      });
       let hookDone = false;
-      const hook = signalHook().then(() => {
+      const hook = signalHook('SIGTERM').then(() => {
         hookDone = true;
       });
       await flush();
       expect(hookDone).toBe(false);
-      expect(exporter.shutdown).not.toHaveBeenCalled();
+      expect(forceFlush).not.toHaveBeenCalled();
 
       pricing.resolve(PRICING_OK);
       await starting;
       await hook;
-      // The batch processor (and its exporter) was added before the shutdown, so it was shut down.
-      expect(processorsOf(provider)).toHaveLength(expectedProcessorCount);
-      expect(exporter.shutdown).toHaveBeenCalled();
+      // The flush ran only once setup had added every processor, the batch processor included.
+      expect(forceFlush).toHaveBeenCalledTimes(1);
+      expect(processorsAtFlush).toBe(expectedProcessorCount);
+      // The app owns SIGTERM here, so its own stopTracing() shuts the exporter down.
+      expect(exporter.shutdown).not.toHaveBeenCalled();
+      expect(isTracingStarted()).toBe(true);
+      forceFlush.mockRestore();
     });
 
     it('the signal hook during a setup that fails still completes', async () => {
@@ -419,7 +433,7 @@ describe('TRC-297 init lifecycle', () => {
 
       const starting = init(cfg());
       await flush();
-      const hook = signalHook();
+      const hook = signalHook('SIGTERM');
       pricing.reject(new Error('boom'));
       await expect(starting).rejects.toThrow('boom');
       await expect(hook).resolves.toBeUndefined();

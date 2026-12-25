@@ -1,5 +1,7 @@
 
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { OtlpExporter } from '../exporter/otlp-exporter';
+import { isSdkTraffic } from '../context/sdk-traffic';
 import { ISpan, SpanStatus } from '../types';
 
 jest.mock('@opentelemetry/exporter-trace-otlp-proto', () => {
@@ -231,5 +233,36 @@ describe('OtlpExporter', () => {
         const exported = mockExport.mock.calls[0][0][0];
         expect(exported.endTime).toEqual(exported.startTime);
         expect(exported.duration).toEqual([0, 0]);
+    });
+
+    it('sends the export as SDK traffic, with and without an exit deadline', async () => {
+        const span: any = {
+            name: 'span',
+            context: { traceId: 't', spanId: 's', traceFlags: 1 },
+            attributes: {},
+            events: [],
+            status: SpanStatus.OK,
+            startTimeNs: 1000,
+            endTimeNs: 2000,
+            durationNs: 1000,
+        };
+        const seen: boolean[] = [];
+        const recordingExport = (_spans: unknown, callback: (r: { code: number }) => void) => {
+            seen.push(isSdkTraffic());
+            callback({ code: 0 });
+        };
+        mockExport.mockImplementation(recordingExport);
+        await exporter.export([span]);
+
+        // With a deadline the export goes through a new exporter bounded by the time left.
+        (OTLPTraceExporter as unknown as jest.Mock).mockImplementationOnce(() => ({
+            export: jest.fn(recordingExport),
+            shutdown: jest.fn().mockResolvedValue(undefined),
+        }));
+        exporter.setExportDeadline(Date.now() + 5000);
+        await exporter.export([span]);
+
+        expect(seen).toEqual([true, true]);
+        expect(mockExport).toHaveBeenCalledTimes(1);
     });
 });
