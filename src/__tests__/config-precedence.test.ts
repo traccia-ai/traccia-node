@@ -17,6 +17,7 @@ import * as path from 'path';
 import { init, stopTracing } from '../auto';
 import { getConfig, updateConfig } from '../config/runtime-config';
 import { getClientConfig } from '../config/client-config';
+import { isGatewayCall, setGatewayUrl } from '../instrumentation/gateway';
 import { configurePrompts } from '../prompts';
 import { ConsoleExporter } from '../exporter/console-exporter';
 import { FileExporter } from '../exporter/file-exporter';
@@ -276,6 +277,16 @@ describe('init() option precedence (TRC-296)', () => {
 
     it('the governance option checkOutboundHttp is accepted', async () => {
       await expect(initWith({ checkOutboundHttp: false })).resolves.toBeDefined();
+    });
+
+    it('gatewayUrl is accepted and names the gateway model calls are left to', async () => {
+      const toSelfHosted = { _client: { baseURL: 'http://localhost:8080/v1' } };
+      try {
+        await expect(initWith({ gatewayUrl: 'http://localhost:8080' })).resolves.toBeDefined();
+        expect(isGatewayCall(toSelfHosted)).toBe(true);
+      } finally {
+        setGatewayUrl(undefined);
+      }
     });
   });
 
