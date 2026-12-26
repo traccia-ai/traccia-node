@@ -128,6 +128,20 @@ export class TracerProvider implements ITracerProvider {
   }
 
   /**
+   * Pass a model call that has no span of its own, made in `span`, to the processors that
+   * count such calls.
+   */
+  notifyModelCall(attributes: Record<string, unknown>, span: ISpan): void {
+    for (const processor of this.spanProcessors) {
+      try {
+        processor.observeModelCall?.(attributes, span);
+      } catch {
+        // Processors should not crash the tracing system
+      }
+    }
+  }
+
+  /**
    * Force flush all processors.
    */
   async forceFlush(timeout?: number): Promise<void> {

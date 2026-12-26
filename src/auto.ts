@@ -48,6 +48,7 @@ import {
   setOutboundHttpChecks,
   snapshotOutboundHttpChecks,
 } from './governance/outbound-http';
+import { getGatewayUrl, setGatewayUrl } from './instrumentation/gateway';
 import { drainOpenCalls, settleOpenCalls, SHUTDOWN_SETTLE_TIMEOUT_MS } from './governance/pep';
 import { configurePrompts, restorePromptsConfig, snapshotPromptsConfig } from './prompts';
 import { patchGemini } from './instrumentation/gemini';
@@ -133,6 +134,10 @@ function applyGovernanceConfig(config: SDKConfig): void {
   } else if (outboundHttpEnabled()) {
     patchOutboundFetch();
   }
+  // Model calls to this gateway URL are recorded and checked by the gateway, not the SDK.
+  if (config.gatewayUrl !== undefined) {
+    setGatewayUrl(config.gatewayUrl);
+  }
 }
 
 /** Every init() option; typed so a key added to SDKConfig must be added here. */
@@ -179,6 +184,7 @@ const SDK_CONFIG_KEYS: Record<keyof SDKConfig, true> = {
   statusCacheTtlSeconds: true,
   policyFailMode: true,
   checkOutboundHttp: true,
+  gatewayUrl: true,
   exitFlushTimeoutMs: true,
   promptCacheTtlS: true,
   promptApiBase: true,
@@ -269,6 +275,7 @@ async function setUp(config: SDKConfig): Promise<TracerProvider> {
   const previousGovernance = snapshotGovernanceConfig();
   const previousPrompts = snapshotPromptsConfig();
   const previousOutboundHttp = snapshotOutboundHttpChecks();
+  const previousGatewayUrl = getGatewayUrl();
   const added: ISpanProcessor[] = [];
   const addProcessor = (processor: ISpanProcessor): void => {
     provider.addSpanProcessor(processor);
@@ -296,6 +303,7 @@ async function setUp(config: SDKConfig): Promise<TracerProvider> {
     restoreGovernanceConfig(previousGovernance);
     restorePromptsConfig(previousPrompts);
     restoreOutboundHttpChecks(previousOutboundHttp);
+    setGatewayUrl(previousGatewayUrl);
     throw error;
   }
 }

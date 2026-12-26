@@ -6,8 +6,8 @@
  * - responses.create() (Responses API)
  */
 
-import { ISpan } from '../types';
-import { tracedProviderCall } from './llm-call';
+import { gatewayArgs, isGatewayCall } from './gateway';
+import { ProviderCallHooks, SpanAttributes, gatewayProviderCall, readableAttributes, tracedProviderCall } from './llm-call';
 
 let _patched = false;
 let _responsesPatched = false;
@@ -144,7 +144,7 @@ export function patchOpenAI(): boolean {
 /**
  * Populate a span from a completed chat completion.
  */
-function populateChatSpan(span: ISpan, response: unknown): void {
+function populateChatSpan(span: SpanAttributes, response: unknown): void {
     const usage = safeGet(response, 'usage') as Record<string, number> | undefined;
     if (usage) {
         span.setAttribute('llm.usage.source', 'provider_usage');
@@ -200,36 +200,16 @@ export function wrapOpenAICreate<T>(
 ): (...args: unknown[]) => Promise<T> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return function wrappedCreate(this: any, ...args: unknown[]): Promise<T> {
+        const resource: unknown = instance || this;
         const kwargs = (args[0] || {}) as Record<string, unknown>;
-
-        const model = kwargs.model as string | undefined;
-        const messages = extractMessages(kwargs);
-        const promptText = extractPromptText(messages);
-
-        const attributes: Record<string, unknown> = {
-            'llm.vendor': 'openai',
-            'span.type': 'LLM',
-        };
-
-        if (model) {
-            attributes['llm.model'] = model;
-        }
-        if (kwargs.stream === true) {
-            attributes['llm.streaming'] = true;
-        }
-        if (promptText) {
-            attributes['llm.prompt'] = promptText;
-        }
-        if (messages.length > 0) {
-            const serialized = JSON.stringify(messages).slice(0, 2000);
-            attributes['llm.openai.messages'] = serialized;
-            attributes['llm.messages'] = serialized;
-        }
-
-        return tracedProviderCall<ChatStreamState>(createFn, instance || this, args, {
+        const throughGateway = isGatewayCall(resource);
+        const hooks: ProviderCallHooks<ChatStreamState> = {
             tracerName: 'openai',
             spanName: 'llm.openai.chat.completions',
-            attributes,
+            // Attributes that cannot be read never stop a call the gateway records.
+            attributes: throughGateway
+                ? readableAttributes(() => chatAttributes(kwargs), { 'llm.vendor': 'openai', 'span.type': 'LLM' })
+                : chatAttributes(kwargs),
             onResponse: populateChatSpan,
             initStreamState: () => ({ content: '' }),
             onStreamEvent: (_span, chunk, state) => {
@@ -255,8 +235,41 @@ export function wrapOpenAICreate<T>(
                     usage: state.usage,
                     choices: [{ message: { content: state.content }, finish_reason: state.finishReason }],
                 }),
-        }) as unknown as Promise<T>;
+        };
+        if (throughGateway) {
+            // The gateway records and checks it; the call still counts towards the run's guardrail summary.
+            return gatewayProviderCall(createFn, resource, gatewayArgs(resource, args), hooks) as unknown as Promise<T>;
+        }
+        return tracedProviderCall(createFn, resource, args, hooks) as unknown as Promise<T>;
     };
+}
+
+/** The request attributes of a chat completions span. */
+function chatAttributes(kwargs: Record<string, unknown>): Record<string, unknown> {
+    const model = kwargs.model as string | undefined;
+    const messages = extractMessages(kwargs);
+    const promptText = extractPromptText(messages);
+
+    const attributes: Record<string, unknown> = {
+        'llm.vendor': 'openai',
+        'span.type': 'LLM',
+    };
+
+    if (model) {
+        attributes['llm.model'] = model;
+    }
+    if (kwargs.stream === true) {
+        attributes['llm.streaming'] = true;
+    }
+    if (promptText) {
+        attributes['llm.prompt'] = promptText;
+    }
+    if (messages.length > 0) {
+        const serialized = JSON.stringify(messages).slice(0, 2000);
+        attributes['llm.openai.messages'] = serialized;
+        attributes['llm.messages'] = serialized;
+    }
+    return attributes;
 }
 
 /**
@@ -399,7 +412,7 @@ export function responsesFinishReason(response: unknown): string | undefined {
 /**
  * Populate a span from a completed Responses API response.
  */
-function populateResponsesSpan(span: ISpan, response: unknown): void {
+function populateResponsesSpan(span: SpanAttributes, response: unknown): void {
     const completion = responsesCompletion(response);
     if (completion) {
         span.setAttribute('llm.completion', completion.slice(0, 1000));

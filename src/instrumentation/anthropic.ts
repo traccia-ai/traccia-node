@@ -5,8 +5,8 @@
  * - messages.create()
  */
 
-import { ISpan } from '../types';
-import { tracedProviderCall } from './llm-call';
+import { gatewayArgs, isGatewayCall } from './gateway';
+import { ProviderCallHooks, SpanAttributes, gatewayProviderCall, readableAttributes, tracedProviderCall } from './llm-call';
 
 let _patched = false;
 
@@ -84,7 +84,7 @@ export function patchAnthropic(): boolean {
 /**
  * Populate a span from a completed Anthropic message.
  */
-function populateAnthropicSpan(span: ISpan, response: unknown): void {
+function populateAnthropicSpan(span: SpanAttributes, response: unknown): void {
     // Extract usage from response
     const usage = safeGet(response, 'usage') as Record<string, number> | undefined;
     if (usage) {
@@ -154,55 +154,16 @@ export function wrapAnthropicCreate<T>(
 ): (...args: unknown[]) => Promise<T> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return function wrappedCreate(this: any, ...args: unknown[]): Promise<T> {
+        const resource: unknown = instance || this;
         const kwargs = (args[0] || {}) as Record<string, unknown>;
-
-        const model = kwargs.model as string | undefined;
-        const messages = kwargs.messages as unknown[] | undefined;
-
-        const attributes: Record<string, unknown> = {
-            'llm.vendor': 'anthropic',
-            'span.type': 'LLM',
-        };
-
-        if (model) {
-            attributes['llm.model'] = model;
-        }
-        if (kwargs.stream === true) {
-            attributes['llm.streaming'] = true;
-        }
-
-        // Extract prompt from messages
-        if (Array.isArray(messages) && messages.length > 0) {
-            const lastUserMessage = messages.filter(
-                (m: unknown) =>
-                    typeof m === 'object' &&
-                    m !== null &&
-                    (m as Record<string, unknown>).role === 'user'
-            ).pop() as Record<string, unknown> | undefined;
-
-            if (lastUserMessage?.content) {
-                const content = lastUserMessage.content;
-                if (typeof content === 'string') {
-                    attributes['llm.prompt'] = content.slice(0, 500);
-                } else if (Array.isArray(content) && content.length > 0) {
-                    // Handle content blocks
-                    const textBlock = content.find(
-                        (block: unknown) =>
-                            typeof block === 'object' &&
-                            block !== null &&
-                            (block as Record<string, unknown>).type === 'text'
-                    ) as Record<string, unknown> | undefined;
-                    if (textBlock?.text) {
-                        attributes['llm.prompt'] = String(textBlock.text).slice(0, 500);
-                    }
-                }
-            }
-        }
-
-        return tracedProviderCall<AnthropicStreamState>(createFn, instance || this, args, {
+        const throughGateway = isGatewayCall(resource);
+        const hooks: ProviderCallHooks<AnthropicStreamState> = {
             tracerName: 'anthropic',
             spanName: 'llm.anthropic.messages',
-            attributes,
+            // Attributes that cannot be read never stop a call the gateway records.
+            attributes: throughGateway
+                ? readableAttributes(() => messagesAttributes(kwargs), { 'llm.vendor': 'anthropic', 'span.type': 'LLM' })
+                : messagesAttributes(kwargs),
             onResponse: populateAnthropicSpan,
             initStreamState: () => ({ text: '' }),
             onStreamEvent: (_span, event, state) => {
@@ -244,6 +205,58 @@ export function wrapAnthropicCreate<T>(
                     content: [{ type: 'text', text: state.text }],
                 });
             },
-        }) as unknown as Promise<T>;
+        };
+        if (throughGateway) {
+            // The gateway records and checks it; the call still counts towards the run's guardrail summary.
+            return gatewayProviderCall(createFn, resource, gatewayArgs(resource, args), hooks) as unknown as Promise<T>;
+        }
+        return tracedProviderCall(createFn, resource, args, hooks) as unknown as Promise<T>;
     };
+}
+
+/** The request attributes of a messages span. */
+function messagesAttributes(kwargs: Record<string, unknown>): Record<string, unknown> {
+    const model = kwargs.model as string | undefined;
+    const messages = kwargs.messages as unknown[] | undefined;
+
+    const attributes: Record<string, unknown> = {
+        'llm.vendor': 'anthropic',
+        'span.type': 'LLM',
+    };
+
+    if (model) {
+        attributes['llm.model'] = model;
+    }
+    if (kwargs.stream === true) {
+        attributes['llm.streaming'] = true;
+    }
+
+    // Extract prompt from messages
+    if (Array.isArray(messages) && messages.length > 0) {
+        const lastUserMessage = messages.filter(
+            (m: unknown) =>
+                typeof m === 'object' &&
+                m !== null &&
+                (m as Record<string, unknown>).role === 'user'
+        ).pop() as Record<string, unknown> | undefined;
+
+        if (lastUserMessage?.content) {
+            const content = lastUserMessage.content;
+            if (typeof content === 'string') {
+                attributes['llm.prompt'] = content.slice(0, 500);
+            } else if (Array.isArray(content) && content.length > 0) {
+                // Handle content blocks
+                const textBlock = content.find(
+                    (block: unknown) =>
+                        typeof block === 'object' &&
+                        block !== null &&
+                        (block as Record<string, unknown>).type === 'text'
+                ) as Record<string, unknown> | undefined;
+                if (textBlock?.text) {
+                    attributes['llm.prompt'] = String(textBlock.text).slice(0, 500);
+                }
+            }
+        }
+    }
+    return attributes;
 }
