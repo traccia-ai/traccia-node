@@ -6,6 +6,7 @@
  */
 
 import { ISpan } from '../types';
+import { gatewayArgs, isGatewayCall } from './gateway';
 import { tracedProviderCall } from './llm-call';
 
 let _patched = false;
@@ -154,6 +155,11 @@ export function wrapAnthropicCreate<T>(
 ): (...args: unknown[]) => Promise<T> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return function wrappedCreate(this: any, ...args: unknown[]): Promise<T> {
+        const resource: unknown = instance || this;
+        if (isGatewayCall(resource)) {
+            // The gateway records and checks it; return the provider's own promise unchanged.
+            return createFn.apply(resource, gatewayArgs(resource, args));
+        }
         const kwargs = (args[0] || {}) as Record<string, unknown>;
 
         const model = kwargs.model as string | undefined;

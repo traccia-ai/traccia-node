@@ -196,6 +196,13 @@ export interface SDKConfig {
    * also TRACCIA_CHECK_OUTBOUND_HTTP=1.
    */
   checkOutboundHttp?: boolean;
+  /**
+   * URL of a self-hosted Traccia gateway. OpenAI chat and Anthropic messages calls to
+   * it, or to https://gateway.traccia.ai, are recorded and policy-checked by the
+   * gateway, not the SDK, which adds trace context so the gateway's span joins this
+   * trace. Also TRACCIA_GATEWAY_URL.
+   */
+  gatewayUrl?: string;
   /** Client cache TTL for loadPrompt in seconds (default 60). */
   promptCacheTtlS?: number;
   /**

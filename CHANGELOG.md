@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- OpenAI `chat.completions.create` and Anthropic `messages.create` calls whose client points at the Traccia Gateway (`https://gateway.traccia.ai`, or a self-hosted gateway set with `init({ gatewayUrl })` or `TRACCIA_GATEWAY_URL`) are left to the Gateway, which records and checks them. Before, the SDK also recorded its own span and ran its own policy check, so each call appeared twice and was checked twice. The SDK now sends such a call with `traceparent` / `tracestate` from the current span and the run's session, user and environment as `traccia_*` baggage, so the Gateway's span sits inside your trace. Only the Gateway's checks apply to these calls: SDK-only policies that read the call's prompt or retrieved context, such as Prompt Pin, no longer run on them. A policy block now comes back as the Gateway's HTTP error from the provider client, not `AgentBlockedError`. OpenAI Responses and Gemini Interactions calls are unchanged, since the Gateway does not proxy them
 - `init({ exitFlushTimeoutMs })` sets how long exporting may take when the process ends without `stopTracing()` (default 5000 ms). Exporters can implement the optional `setExportDeadline(deadline)` to be bounded by it; the SDK's OTLP and HTTP exporters do
 
 ### Fixed
