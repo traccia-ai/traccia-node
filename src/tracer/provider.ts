@@ -114,6 +114,24 @@ export class TracerProvider implements ITracerProvider {
   }
 
   /**
+   * Notify all processors that a span has started.
+   *
+   * Runs synchronously inside startSpan, before the caller's code uses the
+   * span, so processors (and the governance onBeforeExecute hooks they
+   * dispatch) see every span at its execution boundary.
+   */
+  notifySpanStart(span: ISpan): void {
+    for (const processor of this.spanProcessors) {
+      if (!processor.onStart) continue;
+      try {
+        processor.onStart(span);
+      } catch {
+        // Processors should not crash the tracing system
+      }
+    }
+  }
+
+  /**
    * Notify all processors that a span has ended.
    */
   notifySpanEnd(span: ISpan): void {
