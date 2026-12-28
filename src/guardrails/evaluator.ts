@@ -12,14 +12,13 @@ import {
   dedupeFindings,
 } from "./schema";
 import {
-  ATTR_SPAN_TYPE,
-  ATTR_AGENT_SPAN_TYPE,
   ATTR_AGENT_TOOL_NAME,
   ATTR_LLM_MODEL,
   ATTR_LLM_PROMPT,
   ATTR_LLM_COMPLETION,
   ATTR_GUARDRAIL_SUPPRESS_MISSING,
 } from "./constants";
+import { toolCheckSpanType } from "./span-type";
 
 /**
  * Capabilities observed across all spans of a run.
@@ -56,7 +55,7 @@ class Capabilities {
       this.evidence.produces_user_text.push(sid);
     }
     
-    const spanType = String(attrs[ATTR_SPAN_TYPE] || attrs[ATTR_AGENT_SPAN_TYPE] || "");
+    const spanType = toolCheckSpanType(attrs);
     if (spanType === "tool" || spanType === "function" || attrs[ATTR_AGENT_TOOL_NAME] !== undefined) {
       this.usesTools = true;
       this.evidence.uses_tools.push(sid);
