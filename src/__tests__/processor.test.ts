@@ -73,6 +73,48 @@ describe('TokenCountingProcessor', () => {
     expect(span.attributes['llm.usage.source']).toBe('provider_usage');
   });
 
+  it.each([
+    ['Chinese', '今天天气很好', 6],
+    ['Japanese', '今日はいい天気', 7],
+    ['mixed Chinese and English', '用 Python 写代码', 5],
+    ['English', 'The weather is nice today.', 5],
+    ['irregular whitespace', '  one\ttwo\n\nthree ', 3],
+    ['Korean', '오늘 날씨가 좋네요', 3],
+  ])('estimates tokens for %s text', (_name, text, expected) => {
+    const span = {
+      attributes: { 'llm.prompt': text, 'llm.completion': text },
+    } as unknown as ISpan;
+
+    new TokenCountingProcessor().onEnd(span);
+
+    expect(span.attributes['llm.usage.prompt_tokens']).toBe(expected);
+    expect(span.attributes['llm.usage.completion_tokens']).toBe(expected);
+    expect(span.attributes['llm.usage.source']).toBe('estimated.heuristic');
+  });
+
+  it('leaves tokens unset for empty text', () => {
+    const span = {
+      attributes: { 'llm.prompt': '', 'llm.completion': '' },
+    } as unknown as ISpan;
+
+    new TokenCountingProcessor().onEnd(span);
+
+    expect(span.attributes['llm.usage.prompt_tokens']).toBeUndefined();
+    expect(span.attributes['llm.usage.completion_tokens']).toBeUndefined();
+  });
+
+  it('counts each Chinese character in llm.openai.messages', () => {
+    const span = {
+      attributes: { 'llm.openai.messages': [{ role: 'user', content: '今天天气很好' }] },
+    } as unknown as ISpan;
+
+    new TokenCountingProcessor().onEnd(span);
+
+    // The role, six characters and the fixed chat overhead of 3.
+    expect(span.attributes['llm.usage.prompt_tokens']).toBe(10);
+    expect(span.attributes['llm.usage.prompt_source']).toBe('estimated.chat_heuristic');
+  });
+
   it('estimates prompt tokens from llm.openai.messages', () => {
     const processor = new TokenCountingProcessor();
     const span = {

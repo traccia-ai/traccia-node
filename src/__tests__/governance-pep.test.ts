@@ -466,6 +466,38 @@ describe('governance pep', () => {
       expect(estimateTokens({ messages: [{ role: 'user', content: null }] })).toBeUndefined();
     });
 
+    it('counts each Chinese character and Japanese kana', () => {
+      expect(estimateTokens({ prompt: '今天天气很好' })).toBe(6);
+      expect(estimateTokens({ input: '今日はいい天気' })).toBe(7);
+      expect(
+        estimateTokens({
+          messages: [
+            { role: 'system', content: '用 Python 写代码' },
+            { role: 'user', content: [{ type: 'text', text: '今天天气很好' }] },
+          ],
+        })
+      ).toBe(11);
+      expect(
+        estimateTokens({
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: '今天天气很好' },
+                { type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
+              ],
+            },
+          ],
+        })
+      ).toBe(6 + IMAGE_PROMPT_CHARS / 4);
+    });
+
+    it('uses the larger of the word count and characters / 4', () => {
+      expect(estimateTokens({ prompt: 'a b c d e f' })).toBe(6);
+      expect(estimateTokens({ prompt: '오늘 날씨가 좋네요' })).toBe(3);
+      expect(estimateTokens({ prompt: 'x'.repeat(39) + ' y' })).toBe(10);
+    });
+
     it('counts the text of content parts, not "[object Object]"', () => {
       const text = 'x'.repeat(40000);
       expect(estimateTokens({ messages: [{ role: 'user', content: [{ type: 'text', text }] }] })).toBe(10000);
