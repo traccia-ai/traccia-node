@@ -49,6 +49,12 @@ import { patchGroq, patchGroqEsm } from './instrumentation/groq';
 import { patchAxios } from './instrumentation/axios';
 import { patchOpenAI, patchOpenAIResponses } from './instrumentation/openai';
 import { patchAnthropic } from './instrumentation/anthropic';
+import { metrics as otelMetrics } from '@opentelemetry/api';
+import { MeterProvider, PeriodicExportingMetricReader, AggregationTemporality, MetricReader, PushMetricExporter } from '@opentelemetry/sdk-metrics';
+import { resourceFromAttributes } from '@opentelemetry/resources';
+import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
+import { StandardMetrics } from './metrics/meter';
+import { MetricsRecorder, setGlobalRecorder } from './metrics/recorder';
 
 const RUNTIME_KEY = Symbol.for('traccia.runtime');
 
@@ -57,6 +63,9 @@ export interface TracciaRuntime {
   started: boolean;
   taskChildCosts?: import('async_hooks').AsyncLocalStorage<Array<{ cost: number | null }>>;
   costProvider?: TracerProvider | null;
+  meterProvider?: MeterProvider | null;
+  ownsGlobalMeterProvider?: boolean;
+  metricsRecorder?: MetricsRecorder | null;
   /** The stopTracing() in progress; calls made meanwhile return it. */
   stopping?: Promise<void>;
   /** Each provider's shutdown, so stopTracing() and the signal hook shut it down once. */
@@ -70,10 +79,19 @@ export interface TracciaRuntime {
 /** One process shares this object across the CLI bundle and the public SDK. */
 export function runtimeState(): TracciaRuntime {
   const host = globalThis as typeof globalThis & { [RUNTIME_KEY]?: TracciaRuntime };
-  if (!host[RUNTIME_KEY]) {
-    host[RUNTIME_KEY] = { provider: null, started: false };
-  }
-  return host[RUNTIME_KEY];
+  const state = (host[RUNTIME_KEY] ??= {
+    provider: null,
+    started: false,
+    meterProvider: null,
+    ownsGlobalMeterProvider: false,
+    metricsRecorder: null,
+  });
+  if (state.provider === undefined) state.provider = null;
+  if (state.started === undefined) state.started = false;
+  if (state.meterProvider === undefined) state.meterProvider = null;
+  if (state.ownsGlobalMeterProvider === undefined) state.ownsGlobalMeterProvider = false;
+  if (state.metricsRecorder === undefined) state.metricsRecorder = null;
+  return state;
 }
 
 /** True after a successful init()/startTracing() (OTLP export configured). */
@@ -162,6 +180,9 @@ const SDK_CONFIG_KEYS: Record<keyof SDKConfig, true> = {
   enableMetrics: true,
   metricsEndpoint: true,
   metricsSampleRate: true,
+  metricExporter: true,
+  metricReader: true,
+  registerGlobalMeterProvider: true,
   serviceRole: true,
   statusCheckEndpoint: true,
   postBlockEndpoint: true,
@@ -188,6 +209,77 @@ function rejectUnknownOptions(config: SDKConfig): void {
       `init() got unsupported option(s): ${unknown.join(', ')}. Options are camelCase, e.g. sampleRate.`,
       { unsupportedOptions: unknown },
     );
+  }
+}
+
+
+function initializeMetrics(
+  config: SDKConfig,
+  loadedConfig: ReturnType<typeof loadConfig>,
+  endpoint: string,
+  apiKey: string,
+  metricsResourceAttributes: Record<string, unknown>,
+): void {
+  try {
+    const enableMetrics = config.enableMetrics ?? loadedConfig.metrics?.enable_metrics ?? true;
+    if (!enableMetrics) {
+      return;
+    }
+
+    let metricsEndpoint = config.metricsEndpoint || loadedConfig.metrics?.metrics_endpoint || process.env.TRACCIA_METRICS_ENDPOINT;
+    if (!metricsEndpoint) {
+      if (endpoint.endsWith('/v1/traces')) {
+        metricsEndpoint = endpoint.replace('/v1/traces', '/v2/metrics');
+      } else if (endpoint.endsWith('/v2/traces')) {
+        metricsEndpoint = endpoint.replace('/v2/traces', '/v2/metrics');
+      } else {
+        metricsEndpoint = endpoint.replace(/\/+$/, '') + '/v2/metrics';
+      }
+    }
+
+    const sampleRateVal = config.metricsSampleRate ?? loadedConfig.metrics?.metrics_sample_rate ?? 1.0;
+    const metricsSampleRate = Number.isFinite(sampleRateVal) ? Math.min(1, Math.max(0, sampleRateVal)) : 1.0;
+
+    let metricReader = config.metricReader as MetricReader | undefined;
+    if (!metricReader) {
+      let metricExporter = config.metricExporter as PushMetricExporter | undefined;
+      if (!metricExporter) {
+        const headers: Record<string, string> = {};
+        if (apiKey) {
+          headers['Authorization'] = `Bearer ${apiKey}`;
+        }
+        metricExporter = new OTLPMetricExporter({
+          url: metricsEndpoint,
+          headers,
+          temporalityPreference: AggregationTemporality.DELTA,
+        });
+      }
+      metricReader = new PeriodicExportingMetricReader({
+        exporter: metricExporter,
+        exportIntervalMillis: 5000,
+      });
+    }
+
+    const meterProvider = new MeterProvider({
+      resource: resourceFromAttributes(metricsResourceAttributes as Parameters<typeof resourceFromAttributes>[0]),
+      readers: [metricReader],
+    });
+
+    const registered = config.registerGlobalMeterProvider
+      ? otelMetrics.setGlobalMeterProvider(meterProvider)
+      : false;
+    runtimeState().meterProvider = meterProvider;
+    runtimeState().ownsGlobalMeterProvider = registered;
+
+    const meter = meterProvider.getMeter('traccia', '1.0.0');
+    const standardMetrics = StandardMetrics.createStandardMetrics(meter);
+    const recorder = new MetricsRecorder(standardMetrics, metricsSampleRate);
+    recorder.setMeter(meter);
+    setGlobalRecorder(recorder);
+  } catch (err) {
+    if (config.debug ?? loadedConfig.logging?.debug) {
+      console.warn('Failed to initialize Traccia metrics:', err);
+    }
   }
 }
 
@@ -324,10 +416,29 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
     }
   }
 
+  const metricsResourceAttributes: Record<string, unknown> = {
+    'service.name': resolvedServiceName,
+  };
+  if (getAgentId()) {
+    metricsResourceAttributes['agent.id'] = getAgentId();
+  }
+  if (getAgentName()) {
+    metricsResourceAttributes['agent.name'] = getAgentName();
+  }
+  if (getRuntimeEnv()) {
+    metricsResourceAttributes['environment'] = getRuntimeEnv();
+    metricsResourceAttributes['env'] = getRuntimeEnv();
+  }
+  if (config.serviceRole) {
+    metricsResourceAttributes['traccia.service_role'] = config.serviceRole;
+  }
+
   // Parent-based head sampling at span creation: unsampled traces get
   // traceFlags 0 and every export processor drops them.
   // A non-numeric env value parses to NaN, which OTel treats as 0 (drop
   // everything); fall back to the default instead, like the Python SDK.
+  initializeMetrics(config, loadedConfig, endpoint, apiKey, metricsResourceAttributes);
+
   const safeSampleRate = Number.isFinite(sampleRate) ? sampleRate : 1.0;
   const sampler = new Sampler(Math.min(1, Math.max(0, safeSampleRate)));
   provider.setSampler(sampler);
@@ -495,6 +606,78 @@ export async function init(config: SDKConfig = {}): Promise<TracerProvider> {
   return provider;
 }
 
+async function flushWithinDeadline(
+  run: (timeoutMs?: number) => Promise<unknown>,
+  deadline?: number,
+): Promise<void> {
+  const remaining = deadline !== undefined ? deadline - Date.now() : undefined;
+  if (remaining !== undefined && remaining <= 0) {
+    return;
+  }
+  const task = Promise.resolve()
+    .then(() => run(remaining))
+    .catch(() => undefined);
+  if (remaining === undefined) {
+    await task;
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      task,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, remaining);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Flush pending spans and metrics within a single shared timeout budget.
+ */
+export async function forceFlush(timeout?: number): Promise<void> {
+  const state = runtimeState();
+  const deadline =
+    timeout !== undefined && Number.isFinite(timeout) ? Date.now() + Math.max(0, timeout) : undefined;
+  const provider = state.provider;
+  if (provider) {
+    await flushWithinDeadline((remaining) => provider.forceFlush(remaining), deadline);
+  }
+  const meterProvider = state.meterProvider;
+  if (meterProvider && typeof meterProvider.forceFlush === 'function') {
+    await flushWithinDeadline(
+      (remaining) => meterProvider.forceFlush(remaining !== undefined ? { timeoutMillis: remaining } : undefined),
+      deadline,
+    );
+  }
+}
+
+async function shutdownOwnedMetrics(state: TracciaRuntime): Promise<void> {
+  const ownedMeterProvider = state.meterProvider;
+  const ownsGlobal = Boolean(
+    state.ownsGlobalMeterProvider &&
+      ownedMeterProvider &&
+      otelMetrics.getMeterProvider() === ownedMeterProvider,
+  );
+
+  if (ownedMeterProvider && typeof ownedMeterProvider.shutdown === 'function') {
+    try {
+      await ownedMeterProvider.shutdown();
+    } catch {
+      // Ignore
+    }
+  }
+  state.meterProvider = null;
+  state.ownsGlobalMeterProvider = false;
+
+  if (ownsGlobal) {
+    otelMetrics.disable();
+  }
+  setGlobalRecorder(null);
+}
+
 /**
  * Stop tracing and shutdown all processors.
  *
@@ -521,12 +704,14 @@ async function stop(state: TracciaRuntime, timeoutMs: number): Promise<void> {
   const provider = state.provider;
   try {
     if (!provider) {
+      await shutdownOwnedMetrics(state);
       return;
     }
 
     // Settle calls still open, so their spans end before the flush below, and let background
     // governance settles reach the server first.
     await settleOpenCalls(timeoutMs).catch(() => undefined);
+    await shutdownOwnedMetrics(state);
     await shutdownProvider(provider);
     // Tracing is stopped even if a provider was swapped in meanwhile (setTracerProvider()), so
     // the next init() starts afresh; that provider itself stays in place.
@@ -612,6 +797,9 @@ function installExitHooks(): void {
       }
       await drainOpenCalls();
       await current.forceFlush();
+      if (state.meterProvider && typeof state.meterProvider.forceFlush === 'function') {
+        await state.meterProvider.forceFlush({ timeoutMillis: 5000 }).catch(() => undefined);
+      }
     } catch {
       // Silently fail
     }
