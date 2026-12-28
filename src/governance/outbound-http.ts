@@ -94,6 +94,19 @@ export function setOutboundHttpChecks(value: boolean | undefined): void {
   if (value) patchOutboundFetch();
 }
 
+/** The checkOutboundHttp setting as init() left it (undefined: follow the environment variable). */
+export function snapshotOutboundHttpChecks(): boolean | undefined {
+  return state().enabled;
+}
+
+/**
+ * Put back a setting copied with snapshotOutboundHttpChecks(), so a failed init() does not leave
+ * its checkOutboundHttp behind. fetch stays patched; the patch checks this setting on every call.
+ */
+export function restoreOutboundHttpChecks(value: boolean | undefined): void {
+  state().enabled = value;
+}
+
 function hostOf(url: string): string | undefined {
   try {
     return new URL(url).hostname.toLowerCase();

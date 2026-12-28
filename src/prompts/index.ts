@@ -40,6 +40,17 @@ export function configurePrompts(opts: {
 
 export { getPromptApiBase };
 
+/** The settings configurePrompts() changes, so a failed init() can put them back (TRC-297). */
+export function snapshotPromptsConfig(): { cacheTtlS: number; promptApiBase: string | undefined } {
+  return { cacheTtlS: cache.ttlSeconds, promptApiBase: getPromptApiBase() };
+}
+
+/** Put back settings copied with snapshotPromptsConfig(), including an unset API base. */
+export function restorePromptsConfig(snapshot: { cacheTtlS: number; promptApiBase: string | undefined }): void {
+  cache.ttlSeconds = snapshot.cacheTtlS;
+  setPromptApiBase(snapshot.promptApiBase ?? null);
+}
+
 export function resetPromptCache(): void {
   cache.clear();
 }
