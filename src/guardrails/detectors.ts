@@ -32,6 +32,7 @@ import {
   ATTR_LLM_RESPONSE_STATUS,
   ATTR_LLM_COMPLETION,
 } from "./constants";
+import { toolCheckSpanType } from "./span-type";
 
 // Finish reason values that indicate provider-enforced content blocking
 const REFUSAL_FINISH_REASONS = new Set(["content_filter", "content_filtered", "SAFETY"]);
@@ -75,6 +76,22 @@ const REFUSAL_PHRASES = [
   "i must decline",
 ];
 
+const FALSE_TEXT = new Set(["false", "0", "no", "off", ""]);
+
+/**
+ * Read a triggered attribute as a boolean, or undefined when it is missing.
+ * Imported attributes can carry the flag as text, where Boolean("false") is true.
+ */
+function coerceTriggered(value: unknown): boolean | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === "string") {
+    return !FALSE_TEXT.has(value.trim().toLowerCase());
+  }
+  return Boolean(value);
+}
+
 /**
  * Detect guardrails from explicit typed spans (OpenAI Agents or manual observe).
  */
@@ -86,11 +103,10 @@ export function detectExplicit(
   const findings: GuardrailFindingWithMeta[] = [];
   
   // OpenAI Agents SDK guardrail spans
-  const agentSpanType = attrs[ATTR_AGENT_SPAN_TYPE];
+  const agentSpanType = String(attrs[ATTR_AGENT_SPAN_TYPE] || "").toLowerCase();
   if (agentSpanType === "guardrail") {
     const name = (attrs[ATTR_AGENT_GUARDRAIL_NAME] || attrs[ATTR_GUARDRAIL_NAME] || "unnamed_guardrail") as string;
-    const triggeredRaw = attrs[ATTR_AGENT_GUARDRAIL_TRIGGERED] || attrs[ATTR_GUARDRAIL_TRIGGERED];
-    const triggered = triggeredRaw !== undefined ? Boolean(triggeredRaw) : undefined;
+    const triggered = coerceTriggered(attrs[ATTR_AGENT_GUARDRAIL_TRIGGERED] ?? attrs[ATTR_GUARDRAIL_TRIGGERED]);
     
     const categoryRaw = (attrs[ATTR_GUARDRAIL_CATEGORY] || "unknown") as string;
     const category = Object.values(GuardrailCategory).includes(categoryRaw as GuardrailCategory)
@@ -114,11 +130,10 @@ export function detectExplicit(
   }
   
   // Manual observe(as_type="guardrail") spans
-  const spanType = attrs[ATTR_SPAN_TYPE];
+  const spanType = String(attrs[ATTR_SPAN_TYPE] || "").toLowerCase();
   if (spanType === "guardrail" && agentSpanType !== "guardrail") {
     const name = (attrs[ATTR_GUARDRAIL_NAME] || "unnamed_guardrail") as string;
-    const triggeredRaw = attrs[ATTR_GUARDRAIL_TRIGGERED];
-    const triggered = triggeredRaw !== undefined ? Boolean(triggeredRaw) : undefined;
+    const triggered = coerceTriggered(attrs[ATTR_GUARDRAIL_TRIGGERED]);
     
     const categoryRaw = (attrs[ATTR_GUARDRAIL_CATEGORY] || "unknown") as string;
     const category = Object.values(GuardrailCategory).includes(categoryRaw as GuardrailCategory)
@@ -168,7 +183,7 @@ function anthropicVendor(attrs: Record<string, unknown>): boolean {
  * Check if span looks like an LLM call.
  */
 function looksLikeLlmSpan(attrs: Record<string, unknown>): boolean {
-  if (attrs[ATTR_SPAN_TYPE] === "llm") {
+  if (String(attrs[ATTR_SPAN_TYPE] || attrs[ATTR_AGENT_SPAN_TYPE] || "").toLowerCase() === "llm") {
     return true;
   }
   return [
@@ -367,11 +382,11 @@ export function detectHeuristic(
   
   const findings: GuardrailFindingWithMeta[] = [];
   
-  const spanType = attrs[ATTR_SPAN_TYPE] || attrs[ATTR_AGENT_SPAN_TYPE] || "";
+  const spanType = toolCheckSpanType(attrs);
   const errorType = String(attrs[ATTR_ERROR_TYPE] || "");
   const errorMsg = String(attrs[ATTR_ERROR_MESSAGE] || "").toLowerCase();
   
-  if (["tool", "function"].includes(String(spanType)) && errorType) {
+  if (["tool", "function"].includes(spanType) && errorType) {
     // Skip non-denial errors
     if (!NON_DENIAL_ERROR_TYPES.has(errorType)) {
       const denialKeywords = ["permission", "denied", "unauthorized", "forbidden", "not allowed"];
