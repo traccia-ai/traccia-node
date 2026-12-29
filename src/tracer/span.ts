@@ -36,6 +36,7 @@ export class Span implements ISpan {
   public name: string;
   public parentSpanId?: string;
   public otelSpan: OTelSpan;
+  public parentSpanContext?: ISpanContext;
   public isRemoteParent: boolean;
   public isLocalRoot: boolean;
   public localRootSpanId?: string;
@@ -78,7 +79,8 @@ export class Span implements ISpan {
       traceId: ctx.traceId,
       spanId: ctx.spanId,
       traceFlags: ctx.traceFlags,
-      traceState: ctx.traceState?.serialize() || undefined
+      traceState: ctx.traceState?.serialize() || undefined,
+      isRemote: ctx.isRemote,
     };
   }
 
