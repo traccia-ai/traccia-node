@@ -9,6 +9,8 @@ jest.mock('../config/runtime-config', () => ({
     runIdentity: jest.fn((_identity: unknown, fn: () => unknown) => fn()),
     getAgentId: jest.fn(),
     pepFailMode: jest.fn(),
+    // Read by the tracer for each span's session.id/user.id; none are set here.
+    getConfig: jest.fn(() => ({})),
 }));
 
 import { govern } from '../governance/govern';

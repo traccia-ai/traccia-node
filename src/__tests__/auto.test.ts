@@ -4,6 +4,7 @@ import { HttpExporter } from '../exporter/http-exporter';
 import { ConsoleExporter } from '../exporter/console-exporter';
 import { FileExporter } from '../exporter/file-exporter';
 import { ISpanExporter } from '../types';
+import { setSessionId, setUserId } from '../config/runtime-config';
 
 // Mock dependencies
 jest.mock('../exporter/otlp-exporter');
@@ -216,5 +217,27 @@ describe('Auto Instrumentation', () => {
         log.mockRestore();
         expect(logged).toContain('[Span] pii');
         expect(logged).not.toContain('x@y.io');
+    });
+
+    it('writes session.id and user.id on spans, including after a setter call made after init()', async () => {
+        const exporter: ISpanExporter = {
+            export: jest.fn().mockResolvedValue(true),
+            shutdown: jest.fn().mockResolvedValue(undefined)
+        };
+        try {
+            await startTracing({ exporter, sessionId: 'session-init', userId: 'user-init' });
+            const first = getTracer('test').startSpan('first');
+            first.end();
+            setSessionId('session-later');
+            setUserId('user-later');
+            const second = getTracer('test').startSpan('second');
+            second.end();
+
+            expect(first.attributes).toMatchObject({ 'session.id': 'session-init', 'user.id': 'user-init' });
+            expect(second.attributes).toMatchObject({ 'session.id': 'session-later', 'user.id': 'user-later' });
+        } finally {
+            setSessionId(undefined);
+            setUserId(undefined);
+        }
     });
 });
