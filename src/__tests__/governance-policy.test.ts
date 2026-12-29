@@ -154,6 +154,49 @@ describe('governance policy', () => {
     );
   });
 
+  describe.each([
+    ['default', undefined, undefined, 'https://api.traccia.ai/api/v1/agents'],
+    [
+      'custom',
+      'https://custom.example/agents/{agent_id}/status',
+      'https://custom.example/agents/{agent_id}/blocks',
+      'https://custom.example/agents',
+    ],
+  ])('agent IDs with reserved characters, %s endpoints', (_name, statusEndpoint, blockEndpoint, base) => {
+    beforeEach(() => {
+      govConfig.statusCheckEndpoint = statusEndpoint;
+      govConfig.postBlockEndpoint = blockEndpoint;
+    });
+
+    afterEach(() => {
+      govConfig.statusCheckEndpoint = undefined;
+      govConfig.postBlockEndpoint = undefined;
+    });
+
+    it.each([
+      ['bot?v=2', 'bot%3Fv%3D2'],
+      ['bot#1', 'bot%231'],
+      ['team/refund', 'team%2Frefund'],
+      ['50% off', '50%25%20off'],
+      ["a$'b$&c", "a%24'b%24%26c"],
+    ])('encodes %s in the status and block URLs', async (agentId, encoded) => {
+      const client = axios.create();
+      const get = jest.spyOn(client, 'get').mockResolvedValue({
+        status: 200,
+        data: { status: 'hard_block', policy_id: 'pol-enc' },
+      });
+      const post = jest.spyOn(client, 'post').mockResolvedValue({ status: 200, data: {} });
+      _setHttpClientForTests(client);
+
+      await expect(checkAgentStatus(agentId, { policyFailMode: 'closed' })).rejects.toThrow('hard blocked');
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(get.mock.calls.map(([url]) => url)).toEqual([`${base}/${encoded}/status`]);
+      expect(post.mock.calls.map(([url]) => url)).toEqual([`${base}/${encoded}/blocks`]);
+    });
+  });
+
   it('warns and continues on soft_block', async () => {
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const client = axios.create();
