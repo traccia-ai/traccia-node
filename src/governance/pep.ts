@@ -717,8 +717,8 @@ function toolCallText(message: Record<string, unknown>): string {
 }
 
 /**
- * Rough prompt size in tokens, as sent with the policy check: characters / 4, or the count of
- * words and Chinese or Japanese characters when that is larger. Images are counted at
+ * Rough prompt size in tokens, as sent with the policy check: characters / 4, or
+ * the mixed-script estimate when that is larger. Images are counted at
  * IMAGE_PROMPT_CHARS each.
  */
 export function estimateTokens(kwargs: Record<string, unknown>): number | undefined {

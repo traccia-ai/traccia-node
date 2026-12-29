@@ -6,14 +6,36 @@ import { ISpan, ISpanProcessor } from '../types';
 
 const BYTES_PER_TOKEN = 4;
 
-// Chinese and Japanese are written without spaces, so each Chinese character or kana counts by
-// itself; any other run without whitespace is one word.
-const HEURISTIC_TOKEN =
-  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[^\s\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
+// Characters per 100 tokens from the Claude samples in traccia-ai/traccia-py#154.
+const SCRIPT_RATES: [RegExp, number][] = [
+  [/[\u0e00-\u0e7f]+/g, 110], // Thai
+  [/[\u0e80-\u0eff]+/g, 70], // Lao
+  [/[\u1780-\u17ff]+/g, 90], // Khmer
+  [/[\u1000-\u109f]+/g, 90], // Myanmar
+  [/[\uac00-\ud7a3]+/g, 75], // Hangul
+  [/[\u0900-\u097f]+/g, 115], // Devanagari
+];
 
-/** Words in a text, with each Chinese character or kana counted as one. */
+const HAN_OR_KANA =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\u{20000}-\u{2fa1f}\u{30000}-\u{323af}]/gu;
+
+/** Estimate tokens, counting ordinary words and individual Han or kana characters. */
 export function countWords(text: string): number {
-  return text.match(HEURISTIC_TOKEN)?.length ?? 0;
+  let tokens = 0;
+  for (const [script, rate] of SCRIPT_RATES) {
+    let characters = 0;
+    text = text.replace(script, run => {
+      characters += run.length;
+      return ' ';
+    });
+    // Round once per script, even when spaces split it into short words.
+    tokens += Math.ceil((characters * 100) / rate);
+  }
+  text = text.replace(HAN_OR_KANA, () => {
+    tokens++;
+    return ' ';
+  });
+  return tokens + (text.match(/\S+/g)?.length ?? 0);
 }
 
 function estimateTokensFromText(text: string): [number, string] {
