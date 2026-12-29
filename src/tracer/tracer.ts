@@ -11,7 +11,7 @@ import {
   createTraceState,
 } from '@opentelemetry/api';
 import { ITracer, ISpan, ISpanContext } from '../types';
-import { Span } from './span';
+import { Span, isValidTimeNs, nsToHrTime } from './span';
 import {
   runWithSpanAsync,
   getCurrentSpan,
@@ -62,6 +62,8 @@ export class Tracer implements ITracer {
       parent?: ISpan | null;
       parentContext?: ISpanContext | null;
       trustRemoteSampling?: boolean;
+      /** Start time in epoch nanoseconds, for work that began earlier (e.g. framework callbacks); now if omitted. */
+      startTimeNs?: number;
     }
   ): ISpan {
     let activeContext = otelContext.active();
@@ -133,10 +135,15 @@ export class Tracer implements ITracer {
       }
     }
 
+    const requestedStartNs = options?.startTimeNs;
+    const startTimeNs = isValidTimeNs(requestedStartNs) ? requestedStartNs : undefined;
     const attributes = withRuntimeIdentity(options?.attributes);
     const otelOptions: OTelSpanOptions = {
       attributes: attributes as OTelSpanOptions['attributes'],
     };
+    if (startTimeNs !== undefined) {
+      otelOptions.startTime = nsToHrTime(startTimeNs);
+    }
 
     const samplerContext =
       options?.trustRemoteSampling === false
@@ -157,7 +164,8 @@ export class Tracer implements ITracer {
       attributes,
       isRemoteParent,
       isLocalRoot,
-      localRootSpanId
+      localRootSpanId,
+      startTimeNs
     );
   }
 
