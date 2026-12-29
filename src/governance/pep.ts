@@ -22,6 +22,7 @@ import { govConfig } from './config';
 import * as failMode from './fail-mode';
 import { ActiveCall, bindKey, deriveKey, isRunning, KEY_PATTERN, KEY_PREFIX, KeyType, Unkeyable, unkeyableFrom } from './idempotency-key';
 import { isUnconfirmed } from './unconfirmed';
+import { countWords } from '../processor/token-counter';
 import { jsonSafe } from '../utils/json-safe';
 import {
   AgentBlockedError,
@@ -673,71 +674,76 @@ export const IMAGE_PROMPT_CHARS = 4000;
 const IMAGE_PART_TYPES = new Set(['image_url', 'image', 'input_image']);
 
 /**
- * Characters of prompt in one message's content: a string, or an array of content parts
- * (text parts by their text, image parts at IMAGE_PROMPT_CHARS each).
+ * Text and image count of one message's content: a string, or an array of content parts.
  */
-function contentChars(content: unknown): number {
+function contentText(content: unknown): { text: string; images: number } {
   if (typeof content === 'string') {
-    return content.length;
+    return { text: content, images: 0 };
   }
-  if (!Array.isArray(content)) {
-    return 0;
-  }
-  let chars = 0;
-  for (const part of content) {
-    if (typeof part === 'string') {
-      chars += part.length;
-      continue;
+  let text = '';
+  let images = 0;
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === 'string') {
+        text += part;
+        continue;
+      }
+      const p = (part ?? {}) as Record<string, unknown>;
+      if (typeof p.text === 'string') {
+        text += p.text;
+      } else if (typeof p.type === 'string' && IMAGE_PART_TYPES.has(p.type)) {
+        images += 1;
+      }
     }
-    const p = (part ?? {}) as Record<string, unknown>;
-    if (typeof p.text === 'string') {
-      chars += p.text.length;
-    } else if (typeof p.type === 'string' && IMAGE_PART_TYPES.has(p.type)) {
-      chars += IMAGE_PROMPT_CHARS;
-    }
   }
-  return chars;
+  return { text, images };
 }
 
 /**
- * Characters of tool call arguments in an assistant message, which are part of the prompt
- * when the conversation is sent back.
+ * Tool call arguments in an assistant message, which are part of the prompt when the
+ * conversation is sent back.
  */
-function toolCallChars(message: Record<string, unknown>): number {
+function toolCallText(message: Record<string, unknown>): string {
   const calls = message.tool_calls;
   if (!Array.isArray(calls)) {
-    return 0;
+    return '';
   }
-  let chars = 0;
+  let text = '';
   for (const call of calls) {
     const args = ((call ?? {}) as { function?: { arguments?: unknown } }).function?.arguments;
-    chars += typeof args === 'string' ? args.length : 0;
+    text += typeof args === 'string' ? args : '';
   }
-  return chars;
+  return text;
 }
 
 /**
- * Rough prompt size in tokens (characters / 4), as sent with the policy check.
+ * Rough prompt size in tokens, as sent with the policy check: characters / 4, or the count of
+ * words and Chinese or Japanese characters when that is larger. Images are counted at
+ * IMAGE_PROMPT_CHARS each.
  */
 export function estimateTokens(kwargs: Record<string, unknown>): number | undefined {
   const messages = kwargs.messages;
-  let chars = 0;
+  let text = '';
+  let images = 0;
   if (Array.isArray(messages)) {
+    const texts: string[] = [];
     for (const item of messages) {
       const message = (item ?? {}) as Record<string, unknown>;
-      chars += contentChars(message.content) + toolCallChars(message);
+      const content = contentText(message.content);
+      texts.push(content.text + toolCallText(message));
+      images += content.images;
     }
-    // One separator per message boundary, as when the messages were joined with newlines.
-    chars += Math.max(messages.length - 1, 0);
+    text = texts.join('\n');
   } else if (typeof kwargs.prompt === 'string') {
-    chars = kwargs.prompt.length;
+    text = kwargs.prompt;
   } else if (typeof kwargs.input === 'string') {
-    chars = kwargs.input.length;
+    text = kwargs.input;
   }
-  if (!chars) {
+  if (!text && !images) {
     return undefined;
   }
-  return Math.max(Math.floor(chars / 4), 1);
+  const textTokens = Math.max(Math.floor(text.length / 4), countWords(text));
+  return Math.max(textTokens + images * (IMAGE_PROMPT_CHARS / 4), 1);
 }
 
 /** Where this provider API takes the output-token cap: [params, key]. */

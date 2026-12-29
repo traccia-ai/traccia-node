@@ -74,6 +74,30 @@ describe('evaluateRun', () => {
         expect(categories).toContain(GuardrailCategory.TOOL_PERMISSION);
     });
 
+    it.each([
+        [ATTR_SPAN_TYPE, 'TOOL', ['uses_tools', 'has_external_actions']],
+        [ATTR_SPAN_TYPE, 'Function', ['uses_tools', 'has_external_actions']],
+        [ATTR_AGENT_SPAN_TYPE, 'FUNCTION', ['uses_tools', 'has_external_actions']],
+        [ATTR_AGENT_SPAN_TYPE, 'HANDOFF', ['has_external_actions']],
+    ])('should infer capabilities when %s is %s', (key, type, expected) => {
+        const summary = evaluateRun({ allSpanAttrs: [{ [key]: type }], spanIds: ['span-1'], findings: [] });
+        expect(summary.capabilities_observed).toEqual(expected);
+    });
+
+    it.each([
+        ['an observed tool', { 'span.type': 'tool' }],
+        ['a named tool', { 'span.type': 'TOOL', 'tool.name': 'search' }],
+        ['a named agent tool', { 'span.type': 'TOOL', 'agent.tool.name': 'search' }],
+        ['an agent function', { 'span.type': 'TOOL', 'agent.span.type': 'function' }],
+    ])('should count %s that records an HTTP method as tool usage', (_kind, attrs) => {
+        const summary = evaluateRun({
+            allSpanAttrs: [{ ...attrs, 'http.method': 'GET' }],
+            spanIds: ['span-1'],
+            findings: [],
+        });
+        expect(summary.capabilities_observed).toContain('uses_tools');
+    });
+
     it('should respect suppressions (string or array)', () => {
         const summary = evaluateRun({
             allSpanAttrs: [{

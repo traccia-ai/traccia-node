@@ -21,6 +21,22 @@ import {
 } from '../context/context';
 import { IGNORE_REMOTE_SAMPLING_KEY } from '../processor/sampler';
 import { TracerProvider } from './provider';
+import { getConfig } from '../config/runtime-config';
+
+/**
+ * The span's attributes with session.id and user.id from the runtime config added.
+ * Read at span start, so setSessionId()/setUserId() after init() reach later spans;
+ * ids the caller passed win. The caller's object is never modified.
+ */
+function withRuntimeIdentity(attributes?: Record<string, unknown>): Record<string, unknown> | undefined {
+  const { sessionId, userId } = getConfig();
+  if (!sessionId && !userId) return attributes;
+  return {
+    ...(sessionId ? { 'session.id': sessionId } : {}),
+    ...(userId ? { 'user.id': userId } : {}),
+    ...attributes,
+  };
+}
 
 /**
  * Tracer for creating and managing spans.
@@ -121,8 +137,9 @@ export class Tracer implements ITracer {
 
     const requestedStartNs = options?.startTimeNs;
     const startTimeNs = isValidTimeNs(requestedStartNs) ? requestedStartNs : undefined;
+    const attributes = withRuntimeIdentity(options?.attributes);
     const otelOptions: OTelSpanOptions = {
-      attributes: options?.attributes as OTelSpanOptions['attributes'],
+      attributes: attributes as OTelSpanOptions['attributes'],
     };
     if (startTimeNs !== undefined) {
       otelOptions.startTime = nsToHrTime(startTimeNs);
@@ -144,7 +161,7 @@ export class Tracer implements ITracer {
       otelSpan,
       this.provider,
       parentSpanId,
-      options?.attributes,
+      attributes,
       isRemoteParent,
       isLocalRoot,
       localRootSpanId,

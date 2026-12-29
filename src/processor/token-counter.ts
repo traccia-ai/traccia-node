@@ -6,13 +6,23 @@ import { ISpan, ISpanProcessor } from '../types';
 
 const BYTES_PER_TOKEN = 4;
 
+// Chinese and Japanese are written without spaces, so each Chinese character or kana counts by
+// itself; any other run without whitespace is one word.
+const HEURISTIC_TOKEN =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[^\s\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
+
+/** Words in a text, with each Chinese character or kana counted as one. */
+export function countWords(text: string): number {
+  return text.match(HEURISTIC_TOKEN)?.length ?? 0;
+}
+
 function estimateTokensFromText(text: string): [number, string] {
   if (!text) {
     return [0, 'estimated.heuristic'];
   }
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length > 0) {
-    return [words.length, 'estimated.heuristic'];
+  const count = countWords(text);
+  if (count > 0) {
+    return [count, 'estimated.heuristic'];
   }
   return [Math.max(1, Math.ceil(text.length / BYTES_PER_TOKEN)), 'estimated.heuristic'];
 }
