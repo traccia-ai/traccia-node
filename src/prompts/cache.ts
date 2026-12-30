@@ -12,7 +12,8 @@ export interface CacheEntry {
 
 export class PromptCache {
   private entries = new Map<string, CacheEntry>();
-  private refreshing = new Set<string>();
+  /** The current background refresh per key; a refresh whose token is gone must not store its result. */
+  private refreshing = new Map<string, symbol>();
 
   constructor(public ttlSeconds = 60) {}
 
@@ -40,37 +41,48 @@ export class PromptCache {
   }
 
   set(key: CacheKey, payload: Record<string, unknown>, etag?: string): void {
-    this.entries.set(this.serialize(key), {
+    const id = this.serialize(key);
+    this.entries.set(id, {
       payload,
       fetchedAt: Date.now(),
       etag,
     });
+    // This write supersedes any background refresh still in flight.
+    this.refreshing.delete(id);
   }
 
-  beginRefresh(key: CacheKey): boolean {
+  /** Returns a token for the new refresh, or undefined if one is already running for this key. */
+  private beginRefresh(key: CacheKey): symbol | undefined {
     const id = this.serialize(key);
-    if (this.refreshing.has(id)) return false;
-    this.refreshing.add(id);
-    return true;
+    if (this.refreshing.has(id)) return undefined;
+    const token = Symbol(id);
+    this.refreshing.set(id, token);
+    return token;
   }
 
-  endRefresh(key: CacheKey): void {
-    this.refreshing.delete(this.serialize(key));
+  private isCurrentRefresh(key: CacheKey, token: symbol): boolean {
+    return this.refreshing.get(this.serialize(key)) === token;
+  }
+
+  private endRefresh(key: CacheKey, token: symbol): void {
+    if (this.isCurrentRefresh(key, token)) this.refreshing.delete(this.serialize(key));
   }
 
   staleWhileRevalidate(
     key: CacheKey,
     fetch: () => Promise<{ payload: Record<string, unknown>; etag?: string }>,
   ): void {
-    if (!this.beginRefresh(key)) return;
+    const token = this.beginRefresh(key);
+    if (!token) return;
     void (async () => {
       try {
         const { payload, etag } = await fetch();
-        this.set(key, payload, etag);
+        // clear() or a newer set() invalidates this refresh.
+        if (this.isCurrentRefresh(key, token)) this.set(key, payload, etag);
       } catch (err) {
         console.warn(`[traccia.prompts] prompt_stale_served: background refresh failed for ${key.join(',')}:`, err);
       } finally {
-        this.endRefresh(key);
+        this.endRefresh(key, token);
       }
     })();
   }
