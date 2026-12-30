@@ -16,23 +16,26 @@
  */
 
 import { AsyncResource } from 'async_hooks';
-import { getTracer } from '../auto';
-import { runWithSpanAsync } from '../context/context';
+import { getTracer, getTracerProvider } from '../auto';
+import { getCurrentSpan, runWithSpanAsync } from '../context/context';
 import { SpanStatus, ISpan } from '../types';
 import { enforceLlmCall, finishLlmCall } from '../governance/pep';
+
+/** What the hooks may use of a call's span: its attributes. */
+export type SpanAttributes = Pick<ISpan, 'attributes' | 'setAttribute'>;
 
 export interface ProviderCallHooks<S> {
     tracerName: string;
     spanName: string;
     attributes: Record<string, unknown>;
     /** Populate the span from a completed (non-streaming) response. */
-    onResponse(span: ISpan, response: unknown): void;
+    onResponse(span: SpanAttributes, response: unknown): void;
     /** Fresh accumulator for one streamed call. */
     initStreamState(): S;
     /** Called for every streamed event/chunk. */
-    onStreamEvent(span: ISpan, event: unknown, state: S): void;
+    onStreamEvent(span: SpanAttributes, event: unknown, state: S): void;
     /** Called once when the stream completes successfully. */
-    onStreamEnd(span: ISpan, state: S): void;
+    onStreamEnd(span: SpanAttributes, state: S): void;
 }
 
 /** Result of `APIPromise#withResponse()`: `{ data, response, request_id? }`. */
@@ -103,6 +106,18 @@ function carryRequestMetadata(from: unknown, to: unknown): unknown {
         }
     }
     return to;
+}
+
+/** The attributes `read` gives, or `fallback` when they cannot be read. */
+export function readableAttributes(
+    read: () => Record<string, unknown>,
+    fallback: Record<string, unknown>
+): Record<string, unknown> {
+    try {
+        return read();
+    } catch {
+        return fallback;
+    }
 }
 
 /** Span population must never break the caller's request. */
@@ -261,11 +276,9 @@ export function tracedProviderCall<S>(
     // settlement sees the authorizing agent/run identity and trace.
     let inAuthScope = <R>(fn: () => R): R => fn();
     let finalized: Promise<void> | undefined;
-    let isFinalized = false;
 
     const finalize = (error?: unknown): Promise<void> => {
-        if (!isFinalized) {
-            isFinalized = true;
+        if (finalized === undefined) {
             if (error !== undefined) {
                 recordError(span, error);
             }
@@ -275,7 +288,7 @@ export function tracedProviderCall<S>(
                 .catch(noop)
                 .finally(() => span.end());
         }
-        return finalized ?? Promise.resolve();
+        return finalized;
     };
 
     // The request starts eagerly (like the provider APIPromise); parsing is lazy.
@@ -290,6 +303,62 @@ export function tracedProviderCall<S>(
         // Wrapped in an object: returning the thenable APIPromise directly would await it and parse the body.
         return { pending: createFn.apply(thisArg, args) as PendingCall };
     });
+    return lazyProviderCall(request, kwargs, hooks, span, finalize, () => finalized !== undefined);
+}
+
+/**
+ * Run a provider `create` call that the Traccia gateway records and checks: no span and no
+ * policy check. The attributes the call's span would have had are collected the same way and,
+ * when the call ends as that span would have ended, passed to the span processors of the run
+ * the call was made in (`TracerProvider.notifyModelCall`), so the run's guardrail summary
+ * still counts it. Without a current span there is no run, and nothing is passed.
+ */
+export function gatewayProviderCall<S>(
+    createFn: (...args: unknown[]) => unknown,
+    thisArg: unknown,
+    args: unknown[],
+    hooks: ProviderCallHooks<S>
+): ProviderPromise<unknown> {
+    const kwargs = (args[0] || {}) as Record<string, unknown>;
+    // Taken now: the reply or stream may be read in another async context.
+    const enclosing = getCurrentSpan();
+    const attributes: Record<string, unknown> = { ...hooks.attributes };
+    const collected: SpanAttributes = {
+        attributes,
+        setAttribute: (key: string, value: unknown): void => {
+            attributes[key] = value;
+        },
+    };
+    let finalized: Promise<void> | undefined;
+    const finalize = (): Promise<void> => {
+        if (finalized === undefined) {
+            finalized = Promise.resolve();
+            if (enclosing) {
+                safely(() => getTracerProvider().notifyModelCall({ ...attributes }, enclosing));
+            }
+        }
+        return finalized;
+    };
+
+    // The request starts eagerly, as in tracedProviderCall; a synchronous throw becomes a rejection there too.
+    const request = new Promise<{ pending: PendingCall }>((resolve) =>
+        resolve({ pending: createFn.apply(thisArg, args) as PendingCall })
+    );
+    return lazyProviderCall(request, kwargs, hooks, collected, finalize, () => finalized !== undefined);
+}
+
+/**
+ * The provider promise of a started call: parses lazily, records the response or stream on
+ * `span` through `hooks`, and calls `finalize` once when the call ends.
+ */
+function lazyProviderCall<S>(
+    request: Promise<{ pending: PendingCall }>,
+    kwargs: Record<string, unknown>,
+    hooks: ProviderCallHooks<S>,
+    span: SpanAttributes,
+    finalize: (error?: unknown) => Promise<void>,
+    isFinalized: () => boolean
+): ProviderPromise<unknown> {
     request.catch((error) => finalize(error));
 
     let parsed: Promise<RawResult> | undefined;
@@ -309,7 +378,7 @@ export function tracedProviderCall<S>(
                         result.data,
                         (event) => safely(() => hooks.onStreamEvent(span, event, state)),
                         (error) => {
-                            if (error === undefined && !isFinalized) {
+                            if (error === undefined && !isFinalized()) {
                                 safely(() => hooks.onStreamEnd(span, state));
                             }
                             void finalize(error);

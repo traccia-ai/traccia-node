@@ -12,6 +12,7 @@ import { TracerProvider } from '../tracer/provider';
 import { AgentEnrichmentProcessor } from '../processor/agent-enricher';
 import { ISpanExporter, ISpanProcessor, SDKConfig } from '../types';
 import { snapshotOutboundHttpChecks } from '../governance/outbound-http';
+import { isGatewayCall, setGatewayUrl } from '../instrumentation/gateway';
 
 jest.mock('../config/config', () => ({
   loadConfig: jest.fn(),
@@ -561,6 +562,33 @@ describe('TRC-297 init lifecycle', () => {
       await expect(init(cfg({ ...custom, checkOutboundHttp: true }))).rejects.toThrow('boom');
 
       expect(snapshotOutboundHttpChecks()).toBe(before);
+    });
+
+    describe('gatewayUrl', () => {
+      const SELF_HOSTED = 'https://gateway.failed.example/v1';
+      const OK = 'https://gateway.ok.example/v1';
+      const viaUrl = (baseURL: string): boolean => isGatewayCall({ _client: { baseURL } });
+
+      afterEach(() => setGatewayUrl(undefined));
+
+      it("does not leave the failed attempt's gatewayUrl for a retry without it", async () => {
+        mockLoadPricing.mockRejectedValueOnce(new Error('boom'));
+        await expect(init(cfg({ gatewayUrl: SELF_HOSTED }))).rejects.toThrow('boom');
+        expect(viaUrl(SELF_HOSTED)).toBe(false);
+
+        await init(cfg());
+        expect(viaUrl(SELF_HOSTED)).toBe(false);
+      });
+
+      it('puts back the gatewayUrl an earlier successful init() applied', async () => {
+        await init(cfg({ gatewayUrl: OK }));
+        await stopTracing();
+
+        mockLoadPricing.mockRejectedValueOnce(new Error('boom'));
+        await expect(init(cfg({ gatewayUrl: SELF_HOSTED }))).rejects.toThrow('boom');
+        expect(viaUrl(OK)).toBe(true);
+        expect(viaUrl(SELF_HOSTED)).toBe(false);
+      });
     });
 
     it('an invalid policyFailMode (which throws after the endpoints were set) leaves no endpoints behind', async () => {

@@ -59,13 +59,10 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         return;
       }
 
-      // Detect findings from this span
-      const findings = detectAll(
-        attrs,
-        traceId,
-        spanId,
-        this.heuristicsEnabled,
-      );
+      // Scope state to trace ID and local request root if present
+      const isLocalRoot = span.isLocalRoot ?? (span.parentSpanId === undefined || Boolean(span.isRemoteParent));
+      const scopeKey = span.localRootSpanId ? `${traceId}:${span.localRootSpanId}` : traceId;
+      const findings = this.accumulate(scopeKey, attrs, traceId, spanId);
 
       // Write per-span findings as attributes
       if (findings.length > 0) {
@@ -82,25 +79,6 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         }
       }
 
-      // Scope state to trace ID and local request root if present
-      const isLocalRoot = span.isLocalRoot ?? (span.parentSpanId === undefined || Boolean(span.isRemoteParent));
-      const scopeKey = span.localRootSpanId ? `${traceId}:${span.localRootSpanId}` : traceId;
-
-      let state = this.traces.get(scopeKey);
-      if (!state) {
-        if (this.traces.size >= GuardrailDetectorProcessor.MAX_TRACES) {
-          const oldestKey: string | undefined = this.traces.keys().next().value as string | undefined;
-          if (oldestKey !== undefined) {
-            this.traces.delete(oldestKey);
-          }
-        }
-        state = { spanAttrs: [], spanIds: [], findings: [] };
-        this.traces.set(scopeKey, state);
-      }
-      state.spanAttrs.push(attrs);
-      state.spanIds.push(spanId);
-      state.findings.push(...findings);
-
       // Finalize aggregated summary on local request root
       if (isLocalRoot) {
         this.writeSummary(span, scopeKey);
@@ -110,6 +88,46 @@ export class GuardrailDetectorProcessor implements ISpanProcessor {
         `[Traccia] GuardrailDetectorProcessor.onEnd failed: ${exc instanceof Error ? exc.message : String(exc)}`,
       );
     }
+  }
+
+  /**
+   * Count a model call that has no span of its own (one the Traccia gateway records) towards
+   * the run of `span`, the span it was made in, as a child span with `attributes` would count.
+   */
+  public observeModelCall(attributes: Record<string, unknown>, span: ISpan): void {
+    const traceId = span.context.traceId;
+    if (!traceId) {
+      return;
+    }
+    // The key a child of `span` gets: its local root's (see Tracer.startSpan).
+    const localRoot = span.localRootSpanId ?? (span.isLocalRoot ? span.context.spanId : undefined);
+    const scopeKey = localRoot ? `${traceId}:${localRoot}` : traceId;
+    this.accumulate(scopeKey, { ...attributes }, traceId, span.context.spanId);
+  }
+
+  /** Detect findings in `attrs` and add them to the state of `scopeKey`; return the findings. */
+  private accumulate(
+    scopeKey: string,
+    attrs: Record<string, unknown>,
+    traceId: string,
+    spanId: string,
+  ): GuardrailFindingWithMeta[] {
+    const findings = detectAll(attrs, traceId, spanId, this.heuristicsEnabled);
+    let state = this.traces.get(scopeKey);
+    if (!state) {
+      if (this.traces.size >= GuardrailDetectorProcessor.MAX_TRACES) {
+        const oldestKey: string | undefined = this.traces.keys().next().value as string | undefined;
+        if (oldestKey !== undefined) {
+          this.traces.delete(oldestKey);
+        }
+      }
+      state = { spanAttrs: [], spanIds: [], findings: [] };
+      this.traces.set(scopeKey, state);
+    }
+    state.spanAttrs.push(attrs);
+    state.spanIds.push(spanId);
+    state.findings.push(...findings);
+    return findings;
   }
 
   /**
