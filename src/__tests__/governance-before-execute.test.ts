@@ -146,3 +146,131 @@ describe('span start dispatch (TRC-303)', () => {
     expect(unhandled).toEqual([]);
   });
 });
+
+describe('spans started inside a hook skip the hooks (TRC-303 review)', () => {
+  afterEach(clearGlobalHooks);
+
+  // Cap so a regression fails the test instead of looping forever.
+  const CAP = 50;
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  function setup(): { provider: TracerProvider; tracer: ReturnType<TracerProvider['getTracer']> } {
+    const provider = new TracerProvider();
+    provider.addSpanProcessor(new GovernanceEnrichmentProcessor());
+    return { provider, tracer: provider.getTracer('t') };
+  }
+
+  it('sync before-hook that starts a span runs once per outer span', async () => {
+    const { tracer } = setup();
+    const seen: string[] = [];
+    governanceHooks.registerHooks({
+      onBeforeExecute: (span) => {
+        if (seen.length >= CAP) return;
+        seen.push(span.name);
+        tracer.startSpan('hook-span').end();
+      },
+    });
+
+    await tracer.startActiveSpan('agent', () => {
+      tracer.startSpan('child').end();
+    });
+
+    expect(seen).toEqual(['agent', 'child']);
+  });
+
+  it('async before-hook that starts a span after await runs once', async () => {
+    const { tracer } = setup();
+    const seen: string[] = [];
+    governanceHooks.registerHooks({
+      onBeforeExecute: async (span) => {
+        if (seen.length >= CAP) return;
+        seen.push(span.name);
+        await Promise.resolve();
+        await new Promise((resolve) => setImmediate(resolve));
+        tracer.startSpan('hook-span').end();
+      },
+    });
+
+    tracer.startSpan('agent').end();
+    await settle();
+
+    expect(seen).toEqual(['agent']);
+  });
+
+  it('sync after-hook that starts a span runs once per outer span', async () => {
+    const { tracer } = setup();
+    const seen: string[] = [];
+    governanceHooks.registerHooks({
+      onAfterExecute: (span) => {
+        if (seen.length >= CAP) return;
+        seen.push(span.name);
+        tracer.startSpan('hook-span').end();
+      },
+    });
+
+    await tracer.startActiveSpan('agent', () => {
+      tracer.startSpan('child').end();
+    });
+
+    expect(seen).toEqual(['child', 'agent']);
+  });
+
+  it('async after-hook that starts a span after await runs once', async () => {
+    const { tracer } = setup();
+    const seen: string[] = [];
+    governanceHooks.registerHooks({
+      onAfterExecute: async (span) => {
+        if (seen.length >= CAP) return;
+        seen.push(span.name);
+        await new Promise((resolve) => setImmediate(resolve));
+        tracer.startSpan('hook-span').end();
+      },
+    });
+
+    tracer.startSpan('agent').end();
+    await settle();
+
+    expect(seen).toEqual(['agent']);
+  });
+
+  it('a span started in a hook but ended later still skips the after-hook', async () => {
+    const { tracer } = setup();
+    const after: string[] = [];
+    let held: ISpan | undefined;
+    governanceHooks.registerHooks({
+      onBeforeExecute: (span) => {
+        if (span.name === 'agent') held = tracer.startSpan('held');
+      },
+      onAfterExecute: (span) => {
+        after.push(span.name);
+      },
+    });
+
+    const agent = tracer.startSpan('agent');
+    held?.end();
+    agent.end();
+    await settle();
+
+    expect(after).toEqual(['agent']);
+  });
+
+  it('hooks still run for the caller\'s own spans after an async hook', async () => {
+    const { tracer } = setup();
+    const seen: string[] = [];
+    governanceHooks.registerHooks({
+      onBeforeExecute: async (span) => {
+        seen.push(span.name);
+        await Promise.resolve();
+      },
+    });
+
+    tracer.startSpan('first').end();
+    await settle();
+    tracer.startSpan('second').end();
+    await settle();
+
+    expect(seen).toEqual(['first', 'second']);
+  });
+});
