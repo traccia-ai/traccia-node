@@ -156,7 +156,7 @@ export class Tracer implements ITracer {
       isLocalRoot = true;
     }
 
-    return new Span(
+    const span = new Span(
       name,
       otelSpan,
       this.provider,
@@ -167,6 +167,8 @@ export class Tracer implements ITracer {
       localRootSpanId,
       startTimeNs
     );
+    this.provider.notifySpanStart(span);
+    return span;
   }
 
   /**
