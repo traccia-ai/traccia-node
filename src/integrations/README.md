@@ -163,7 +163,7 @@ AGENT_DASHBOARD_BATCH_SIZE=10
 AGENT_DASHBOARD_BATCH_INTERVAL_MS=5000
 ```
 
-See [Configuration Guide](../README.md#configuration) for all options.
+See [Configuration Guide](https://traccia.ai/docs/reference/configuration/) for all options.
 
 ## Error Handling
 
@@ -282,6 +282,6 @@ To add new integrations:
 
 For issues or questions:
 
-- 📖 [Main README](../README.md)
+- 📖 [Main README](../../README.md)
 - 🐛 [GitHub Issues](https://github.com/stratumtech/traccia-sdk)
 - 💬 [Discussions](https://github.com/stratumtech/traccia-sdk/discussions)
