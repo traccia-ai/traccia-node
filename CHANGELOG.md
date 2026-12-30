@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The prompt size sent with a policy check counts each Chinese character and Japanese kana too, so a Spend Cap policy sees a realistic estimate for that text. It is now the larger of that count (other text counts by word) and characters / 4. Before, it was always characters / 4, about a quarter of the characters in a Chinese or Japanese prompt
 - A guardrail flag given as text is read by its meaning: `guardrail.triggered` or `agent.guardrail.triggered` set to `"false"`, `"0"`, `"no"`, `"off"` or an empty string is now not triggered. Before, any non-empty text counted as triggered. `agent.guardrail.triggered: false` is also kept; before, it was dropped in favour of `guardrail.triggered`, and the finding's status was `present` instead of `not_triggered` when that was missing
 - Guardrail detection matches `span.type` and `agent.span.type` in any case, so spans marked `GUARDRAIL`, `LLM` or `TOOL` are no longer missed. The SDK's own HTTP client, Express, Fastify and prompt-fetch spans are marked `TOOL` too, but are plain requests, so they still do not count as tool use
+- Agent IDs with characters such as `/`, `?` or `#` are encoded in the agent status and block URLs, including custom `statusCheckEndpoint` and `postBlockEndpoint` templates. Before, `bot?v=2` or `bot#1` asked for the wrong URL
 
 ## [0.1.24] - 2026-12-23
 

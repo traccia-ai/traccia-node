@@ -212,18 +212,23 @@ function deriveBaseUrl(tracesEndpoint: string): string {
   return `${url.protocol}//${url.host}`;
 }
 
+/** The ID is one path segment, so `/`, `?` and `#` in it are encoded. A replacer function keeps `$` literal. */
+function withAgentId(template: string, agentId: string): string {
+  return template.replace('{agent_id}', () => encodeURIComponent(agentId));
+}
+
 function statusUrl(baseUrl: string, agentId: string): string {
   if (govConfig.statusCheckEndpoint) {
-    return govConfig.statusCheckEndpoint.replace('{agent_id}', agentId);
+    return withAgentId(govConfig.statusCheckEndpoint, agentId);
   }
-  return `${baseUrl}${DEFAULT_STATUS_PATH.replace('{agent_id}', agentId)}`;
+  return `${baseUrl}${withAgentId(DEFAULT_STATUS_PATH, agentId)}`;
 }
 
 function blockUrl(baseUrl: string, agentId: string): string {
   if (govConfig.postBlockEndpoint) {
-    return govConfig.postBlockEndpoint.replace('{agent_id}', agentId);
+    return withAgentId(govConfig.postBlockEndpoint, agentId);
   }
-  return `${baseUrl}${DEFAULT_BLOCK_PATH.replace('{agent_id}', agentId)}`;
+  return `${baseUrl}${withAgentId(DEFAULT_BLOCK_PATH, agentId)}`;
 }
 
 function handleStatus(status: string, agentId: string): void {
