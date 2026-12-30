@@ -138,6 +138,116 @@ describe('loadPrompt', () => {
     expect(third?.isStale).toBe(false);
   });
 
+  describe('background refresh in flight', () => {
+    const textPrompt = (version: number) => ({
+      payload: {
+        name: 'p',
+        type: 'text',
+        version,
+        version_id: `v${version}`,
+        label: 'production',
+        body: { text: `v${version}` },
+      },
+    });
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+
+    /** Caches v1, expires it, and starts a background refresh that waits on the returned handles. */
+    async function startBackgroundRefresh() {
+      const now = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+      _setFetchImplForTests(async () => textPrompt(1));
+      await loadPrompt({ name: 'p' });
+      clock.mockReturnValue(now + 120_000);
+
+      let finish!: (result: ReturnType<typeof textPrompt>) => void;
+      let fail!: (err: Error) => void;
+      const fetchImpl = jest.fn(
+        () =>
+          new Promise<ReturnType<typeof textPrompt>>((resolve, reject) => {
+            finish = resolve;
+            fail = reject;
+          }),
+      );
+      _setFetchImplForTests(fetchImpl);
+      const stale = await loadPrompt({ name: 'p' });
+      expect(stale.isStale).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      return { clock, now, fetchImpl, finish, fail };
+    }
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('does not overwrite a newer force refresh', async () => {
+      const { finish } = await startBackgroundRefresh();
+      _setFetchImplForTests(async () => textPrompt(3));
+      await loadPrompt({ name: 'p', forceRefresh: true });
+
+      finish(textPrompt(2));
+      await flush();
+
+      const next = await loadPrompt({ name: 'p' });
+      expect(next.version).toBe(3);
+      expect(next.isStale).toBe(false);
+    });
+
+    it('does not refill a cleared cache', async () => {
+      const { finish } = await startBackgroundRefresh();
+      resetPromptCache();
+
+      finish(textPrompt(2));
+      await flush();
+
+      const fetchLatest = jest.fn(async () => textPrompt(3));
+      _setFetchImplForTests(fetchLatest);
+      expect((await loadPrompt({ name: 'p' })).version).toBe(3);
+      expect(fetchLatest).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not end a newer background refresh', async () => {
+      const { clock, now, finish } = await startBackgroundRefresh();
+      _setFetchImplForTests(async () => textPrompt(3));
+      await loadPrompt({ name: 'p', forceRefresh: true });
+      clock.mockReturnValue(now + 240_000);
+
+      let finishNewer!: (result: ReturnType<typeof textPrompt>) => void;
+      const newerFetch = jest.fn(
+        () => new Promise<ReturnType<typeof textPrompt>>((resolve) => (finishNewer = resolve)),
+      );
+      _setFetchImplForTests(newerFetch);
+      await loadPrompt({ name: 'p' });
+      expect(newerFetch).toHaveBeenCalledTimes(1);
+
+      finish(textPrompt(2));
+      await flush();
+      expect((await loadPrompt({ name: 'p' })).version).toBe(3);
+      expect(newerFetch).toHaveBeenCalledTimes(1);
+
+      finishNewer(textPrompt(4));
+      await flush();
+      const next = await loadPrompt({ name: 'p' });
+      expect(next.version).toBe(4);
+      expect(next.isStale).toBe(false);
+    });
+
+    it('runs once per prompt, and again after a failure', async () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { fetchImpl, fail } = await startBackgroundRefresh();
+      await loadPrompt({ name: 'p' });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+      fail(new PromptFetchError('down'));
+      await flush();
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      const kept = await loadPrompt({ name: 'p' });
+      expect(kept.version).toBe(1);
+      expect(kept.isStale).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('uses fallback and sets is_fallback', async () => {
     _setFetchImplForTests(async () => {
       throw new PromptFetchError('down');
