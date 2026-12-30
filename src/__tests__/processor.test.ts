@@ -79,7 +79,15 @@ describe('TokenCountingProcessor', () => {
     ['mixed Chinese and English', '用 Python 写代码', 5],
     ['English', 'The weather is nice today.', 5],
     ['irregular whitespace', '  one\ttwo\n\nthree ', 3],
-    ['Korean', '오늘 날씨가 좋네요', 3],
+    ['Korean', '오늘 날씨가 좋네요', 11],
+    ['Thai', 'ภาษาไทย', 7],
+    ['Lao', 'ພາສາລາວ', 10],
+    ['Khmer', 'ភាសាខ្មែរ', 10],
+    ['Burmese', 'မြန်မာစာ', 9],
+    ['Hindi', 'नमस्ते दुनिया', 11],
+    ['half-width kana and supplementary Han', 'ｶﾀｶﾅ𠀀𠀁', 6],
+    ['Thai between English words', 'SDKภาษาไทยOpenAI', 9],
+    ['Thai and English', 'ภาษาไทย OpenAI SDK', 9],
   ])('estimates tokens for %s text', (_name, text, expected) => {
     const span = {
       attributes: { 'llm.prompt': text, 'llm.completion': text },

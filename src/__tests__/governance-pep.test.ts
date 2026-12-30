@@ -494,7 +494,8 @@ describe('governance pep', () => {
 
     it('uses the larger of the word count and characters / 4', () => {
       expect(estimateTokens({ prompt: 'a b c d e f' })).toBe(6);
-      expect(estimateTokens({ prompt: '오늘 날씨가 좋네요' })).toBe(3);
+      expect(estimateTokens({ prompt: '오늘 날씨가 좋네요' })).toBe(11);
+      expect(estimateTokens({ prompt: 'SDKภาษาไทย' })).toBe(8);
       expect(estimateTokens({ prompt: 'x'.repeat(39) + ' y' })).toBe(10);
     });
 
