@@ -50,6 +50,7 @@ import {
 } from '../governance/pep';
 import { getMetricsRecorder } from '../metrics/recorder';
 import { computeCost } from '../processor/cost-processor';
+import { countWords } from '../processor/token-counter';
 import { SpanStatus, ISpan } from '../types';
 
 let _patched = false;
@@ -254,23 +255,62 @@ function cachedTokens(usage: unknown, prompt: unknown): number {
 }
 
 /**
- * Characters of output in a message or delta: its content, its reasoning (Groq bills reasoning
- * tokens as output) and any tool call arguments.
+ * Output text for the shared heuristic: content, billed reasoning and tool arguments.
+ * Keep each logical text separate until the final estimate so neither a split word
+ * nor interleaved tool deltas change the count. Only content is exported on the span.
  */
-function outputChars(message: unknown): number {
-  let chars = 0;
-  for (const field of ['content', 'reasoning']) {
-    const text = safeGet(message, field);
-    chars += typeof text === 'string' ? text.length : 0;
-  }
-  const toolCalls = safeGet(message, 'tool_calls');
-  if (Array.isArray(toolCalls)) {
-    for (const call of toolCalls) {
-      const args = safeGet(call, 'function.arguments');
-      chars += typeof args === 'string' ? args.length : 0;
+class OutputText {
+  private readonly content: string[] = [];
+  private readonly reasoning: string[] = [];
+  private readonly toolArguments = new Map<number, string[]>();
+
+  public append(message: unknown): void {
+    const content = safeGet(message, 'content');
+    if (typeof content === 'string' && content) {
+      this.content.push(content);
+    }
+    const reasoning = safeGet(message, 'reasoning');
+    if (typeof reasoning === 'string' && reasoning) {
+      this.reasoning.push(reasoning);
+    }
+    const toolCalls = safeGet(message, 'tool_calls');
+    if (Array.isArray(toolCalls)) {
+      toolCalls.forEach((call, position) => {
+        const args = safeGet(call, 'function.arguments');
+        if (typeof args === 'string' && args) {
+          const index = safeGet(call, 'index');
+          const key = typeof index === 'number' ? index : position;
+          const parts = this.toolArguments.get(key) ?? [];
+          parts.push(args);
+          this.toolArguments.set(key, parts);
+        }
+      });
     }
   }
-  return chars;
+
+  public get completion(): string {
+    return this.content.join('');
+  }
+
+  public clear(): void {
+    this.content.length = 0;
+    this.reasoning.length = 0;
+    this.toolArguments.clear();
+  }
+
+  public estimate(): number {
+    const parts = [
+      this.completion,
+      this.reasoning.join(''),
+      ...Array.from(this.toolArguments.values(), (chunks) => chunks.join('')),
+    ];
+    const chars = parts.reduce((total, part) => total + part.length, 0);
+    // Keep the existing (rounded up) character-based floor, but use the same mixed-script
+    // estimator as the policy prompt check when it gives a larger count. Like traccia-py,
+    // count each completed logical field separately (not each individual delta).
+    const words = parts.reduce((total, part) => total + countWords(part), 0);
+    return Math.max(Math.ceil(chars / 4), words, 1);
+  }
 }
 
 /**
@@ -359,9 +399,7 @@ class CallState implements OpenCall {
    * shutdown. Not the stream itself, so a dropped stream can still be collected.
    */
   private controller: StreamController | undefined;
-  private readonly parts: string[] = [];
-  /** Output characters streamed so far (content and tool call arguments). */
-  private streamedChars = 0;
+  private readonly output = new OutputText();
   /** Stream chunks read so far. */
   private chunks = 0;
   private respModel: unknown;
@@ -399,6 +437,10 @@ class CallState implements OpenCall {
    * Collect content, finish reason and usage from one ChatCompletionChunk.
    */
   public onChunk(chunk: unknown): void {
+    // An open stream may continue after tracing has shut down. Do not retain further text.
+    if (this.ended) {
+      return;
+    }
     this.chunks++;
     try {
       this.respModel = this.respModel || safeGet(chunk, 'model');
@@ -409,11 +451,7 @@ class CallState implements OpenCall {
         this.usage = usage;
       }
       const choice = firstChoice(chunk);
-      const content = safeGet(choice, 'delta.content');
-      if (typeof content === 'string' && content) {
-        this.parts.push(content);
-      }
-      this.streamedChars += outputChars(safeGet(choice, 'delta'));
+      this.output.append(safeGet(choice, 'delta'));
       const finishReason = safeGet(choice, 'finish_reason');
       if (finishReason) {
         this.finishReason = finishReason;
@@ -546,7 +584,7 @@ class CallState implements OpenCall {
         }
         let usage: unknown;
         let respModel: unknown;
-        let chars: number;
+        let output: OutputText;
         // Whether any of the response reached the caller, so Groq produced output.
         let read: boolean;
         if (outcome.kind === 'success' && outcome.response !== undefined) {
@@ -556,7 +594,8 @@ class CallState implements OpenCall {
           const content = safeGet(choice, 'message.content');
           usage = safeGet(response, 'usage');
           respModel = safeGet(response, 'model');
-          chars = outputChars(safeGet(choice, 'message'));
+          output = new OutputText();
+          output.append(safeGet(choice, 'message'));
           recordCompletion(
             this.span,
             typeof content === 'string' ? content : undefined,
@@ -568,11 +607,11 @@ class CallState implements OpenCall {
           // this keeps the text and any usage that arrived, as a stopped loop does.
           usage = this.usage;
           respModel = this.respModel;
-          chars = this.streamedChars;
+          output = this.output;
           read = this.chunks > 0;
           recordCompletion(
             this.span,
-            this.parts.join('') || undefined,
+            this.output.completion || undefined,
             outcome.kind === 'success' ? this.finishReason : undefined,
             respModel
           );
@@ -592,7 +631,7 @@ class CallState implements OpenCall {
         const model =
           (typeof respModel === 'string' && respModel) || this.requestModel || undefined;
         const tokens = readTokens(usage);
-        const estimate = tokens ? undefined : this.estimate(chars, read);
+        const estimate = tokens ? undefined : this.estimate(output, read);
         const settle = this.settlement(outcome, tokens, model, estimate);
         // The span records the counts the settlement uses: Groq's usage, else the estimate
         // (also for a call charged its reservation, when output was seen).
@@ -608,6 +647,7 @@ class CallState implements OpenCall {
       } catch {
         // Recording is best-effort; the span still ends below.
       } finally {
+        this.output.clear();
         this.span.end();
         this.ended = true;
         if (!watchStream) {
@@ -635,17 +675,18 @@ class CallState implements OpenCall {
 
   /**
    * Estimated token counts of a call Groq reported no usage for, once any of the response was
-   * read: the output from its characters (content, reasoning and tool call arguments, 4 per
-   * token, at least one), the prompt from the request. Undefined when nothing was read.
-   *
-   * @param chars - Output characters read
-   * @param read - Whether any of the response reached the caller
+   * read: use the shared mixed-script heuristic with the existing character floor for
+   * output (content, reasoning and tool arguments), and the prompt estimate from the request.
+   * Undefined when nothing was read.
    */
-  private estimate(chars: number, read: boolean): { input: number; output: number } | undefined {
-    if (!read && chars <= 0) {
+  private estimate(
+    output: OutputText,
+    read: boolean
+  ): { input: number; output: number } | undefined {
+    if (!read) {
       return undefined;
     }
-    return { input: this.promptTokens ?? 0, output: Math.max(Math.ceil(chars / 4), 1) };
+    return { input: this.promptTokens ?? 0, output: output.estimate() };
   }
 
   /**

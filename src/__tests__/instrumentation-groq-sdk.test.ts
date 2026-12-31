@@ -129,6 +129,56 @@ describe.each(['esm', 'cjs'] as const)('real groq-sdk loaded as %s', (mode) => {
     expect(result.settles[0].release).toBe(false);
   });
 
+  it.each(['cjkBreak', 'cjkSplitBreak', 'cjkCompletion'])(
+    '%s: counts Han characters when no provider usage is received',
+    (name) => {
+      const result = run.results[name];
+      const output = Array.from('今天天气很好我想去公园散步').length;
+      expect(result.error).toBeUndefined();
+      expect(result.checks).toBe(1);
+      expect(result.spans).toEqual([{ ended: 1, vendor: 'groq' }]);
+      expect(result.settles).toEqual([
+        expect.objectContaining({
+          release: false,
+          model: 'llama-3.3-70b-versatile',
+          output_tokens: output,
+        }),
+      ]);
+      expect(result.usage).toEqual([{ source: 'estimated', prompt: 4, completion: output }]);
+    }
+  );
+
+  it('mixed-script estimation includes reasoning and tool arguments without overcounting split words', () => {
+    const result = run.results.mixedOutputBreak;
+    // Two Latin words, three Japanese characters, and four tool-argument Han characters.
+    expect(result.error).toBeUndefined();
+    expect(result.spans).toEqual([{ ended: 1, vendor: 'groq' }]);
+    expect(result.settles).toEqual([expect.objectContaining({ release: false, output_tokens: 9 })]);
+    expect(result.usage).toEqual([{ source: 'estimated', prompt: 4, completion: 9 }]);
+  });
+
+  it.each([
+    ['astralSplitBreak', 4],
+    ['toolArgsSplitBreak', 6],
+    ['mixedScriptFieldRounds', 12],
+  ] as const)('%s: preserves logical characters and words across deltas', (name, output) => {
+    const result = run.results[name];
+    expect(result.error).toBeUndefined();
+    expect(result.spans).toEqual([{ ended: 1, vendor: 'groq' }]);
+    expect(result.settles).toEqual([
+      expect.objectContaining({ release: false, output_tokens: output }),
+    ]);
+    expect(result.usage).toEqual([{ source: 'estimated', prompt: 4, completion: output }]);
+  });
+
+  it('preserves Groq-reported usage for CJK text', () => {
+    const result = run.results.cjkProviderUsage;
+    expect(result.error).toBeUndefined();
+    expect(result.spans).toEqual([{ ended: 1, vendor: 'groq' }]);
+    expect(result.settles).toEqual([PRICED_SETTLE]);
+    expect(result.usage).toEqual([{ source: 'provider_usage', prompt: 12, completion: 3 }]);
+  });
+
   it('a call that is never awaited still ends its span and is charged once collected', () => {
     const result = run.results.fireAndForget;
     expect(result.checks).toBe(1);
