@@ -78,6 +78,8 @@ const CHUNKS = [
 const sse = (chunks) =>
   chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n';
 
+let responseChunks = CHUNKS;
+let completion = COMPLETION;
 let status = 200;
 // When set, a stream sends its first two chunks and then nothing until it is aborted.
 let hang = false;
@@ -107,9 +109,9 @@ const fetch = async (_url, init) => {
     return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   }
   if (body.stream) {
-    return new Response(sse(CHUNKS), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    return new Response(sse(responseChunks), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   }
-  return new Response(JSON.stringify(COMPLETION), {
+  return new Response(JSON.stringify(completion), {
     status: 200,
     headers: { 'content-type': 'application/json' },
   });
@@ -168,6 +170,99 @@ await run('stream', async () => {
 await run('streamBreak', async () => {
   for await (const _ of await create({ stream: true })) break;
 });
+// No final usage has arrived: Groq output estimates must be script-aware and independent
+// of how the provider divides the same output into chunks.
+const makeChunk = (delta) => ({ id: 'c1', model: MODEL, choices: [{ index: 0, delta }] });
+const text = '今天天气很好我想去公园散步';
+responseChunks = [makeChunk({ content: text }), CHUNKS.at(-1)];
+await run('cjkBreak', async () => {
+  for await (const _ of await create({ stream: true })) break;
+});
+responseChunks = [
+  makeChunk({ content: text.slice(0, 5) }),
+  makeChunk({ content: text.slice(5) }),
+  CHUNKS.at(-1),
+];
+await run('cjkSplitBreak', async () => {
+  let count = 0;
+  for await (const _ of await create({ stream: true })) {
+    if (++count === 2) break;
+  }
+});
+// Reading the same stream to completion must preserve Groq-reported usage.
+await run('cjkProviderUsage', async () => {
+  for await (const _ of await create({ stream: true }));
+});
+responseChunks = [
+  makeChunk({ content: 'alp', reasoning: '考', tool_calls: [
+    { index: 0, function: { arguments: '東' } },
+    { index: 1, function: { arguments: '京' } },
+  ] }),
+  makeChunk({ content: 'ha beta', reasoning: 'え中', tool_calls: [
+    { index: 0, function: { arguments: '京' } },
+    { index: 1, function: { arguments: '都' } },
+  ] }),
+  CHUNKS.at(-1),
+];
+await run('mixedOutputBreak', async () => {
+  let count = 0;
+  for await (const _ of await create({ stream: true })) {
+    if (++count === 2) break;
+  }
+});
+// Supplementary-plane Han characters can be split at a UTF-16 code-unit boundary.
+const astral = '𠀀𠀁𠀂𠀃';
+responseChunks = [
+  makeChunk({ content: astral.slice(0, 1) }),
+  makeChunk({ content: astral.slice(1, 5) }),
+  makeChunk({ content: astral.slice(5) }),
+  CHUNKS.at(-1),
+];
+await run('astralSplitBreak', async () => {
+  let count = 0;
+  for await (const _ of await create({ stream: true })) {
+    if (++count === 3) break;
+  }
+});
+responseChunks = [
+  makeChunk({ content: 'あ', tool_calls: [
+    { index: 0, function: { arguments: 'ab ' } },
+    { index: 1, function: { arguments: 'ef' } },
+    { index: 2, function: { arguments: 'ij' } },
+  ] }),
+  // Reverse the order to verify tool indices, not array positions, identify each logical argument.
+  makeChunk({ tool_calls: [
+    { index: 1, function: { arguments: ' gh' } },
+    { index: 0, function: { arguments: 'cd' } },
+    { index: 2, function: { arguments: 'kl' } },
+  ] }),
+  CHUNKS.at(-1),
+];
+await run('toolArgsSplitBreak', async () => {
+  let count = 0;
+  for await (const _ of await create({ stream: true })) {
+    if (++count === 2) break;
+  }
+});
+// Mirror the Python SDK: count each logical output field separately. Thai's heuristic
+// rounds six characters up to six tokens, while counting both fields together gives eleven.
+responseChunks = [
+  makeChunk({ content: 'กขคงจฉ', reasoning: 'ชซฌญฎฏ' }),
+  CHUNKS.at(-1),
+];
+await run('mixedScriptFieldRounds', async () => {
+  for await (const _ of await create({ stream: true })) break;
+});
+completion = {
+  ...COMPLETION,
+  usage: undefined,
+  choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: text } }],
+};
+await run('cjkCompletion', async () => {
+  await create();
+});
+responseChunks = CHUNKS;
+completion = COMPLETION;
 await run('toReadableStream', async () => {
   const reader = (await create({ stream: true })).toReadableStream().getReader();
   while (!(await reader.read()).done);

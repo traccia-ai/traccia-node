@@ -128,6 +128,31 @@ describe('Groq estimated usage on the span', () => {
     expect(attrs['llm.cost.source']).toBe('estimated');
   });
 
+  it('prices the CJK estimate on the exported span and in the settlement identically', async () => {
+    await start({ pricingOverride: { [MODEL]: { inputCost: 1.5, outputCost: 1.5 } } });
+    const traced = wrapGroqChatCompletionsCreate(
+      jest.fn(async (_body: unknown) =>
+        fakeStream([chunk({ content: '今天天气很好我想去公园散步' })], true)
+      ),
+      null
+    );
+    const stream = (await runIdentity({ pepEnabled: true }, () =>
+      traced({ model: MODEL, messages: MSGS, stream: true })
+    )) as AsyncIterable<unknown>;
+    for await (const _ of stream) {
+      break;
+    }
+    await stopTracing();
+
+    const [settle] = settles();
+    expect(settle).toMatchObject({ input_tokens: PROMPT_ESTIMATE, output_tokens: 13 });
+    expect(settle.actual_usd).toBeCloseTo(((PROMPT_ESTIMATE + 13) * 1.5) / 1000, 12);
+    const attrs = groqSpan();
+    expectEstimate(attrs, 13);
+    expect(attrs['llm.cost.usd']).toBe(settle.actual_usd);
+    expect(attrs['llm.cost.source']).toBe('estimated');
+  });
+
   it('a reply with only a tool call and no usage records the tool call arguments it is charged', async () => {
     await start();
     const args = '{"city":"Paris","unit":"celsius"}'; // 33 characters: 9 tokens
