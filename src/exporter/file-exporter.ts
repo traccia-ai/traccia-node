@@ -115,10 +115,10 @@ export class FileExporter implements ISpanExporter {
             return 0; // UNSET
         };
 
-        const toEvent = (ev: { name?: string; attributes?: Record<string, unknown>; timestampNs?: number }) => ({
+        const toEvent = (ev: { name?: string; attributes?: Record<string, unknown>; timestamp?: number }) => ({
             name: ev.name,
             attributes: sanitize(ev.attributes || {}),
-            timestamp_ns: ev.timestampNs,
+            timestamp_ns: ev.timestamp,
         });
 
         // Build resource attributes
