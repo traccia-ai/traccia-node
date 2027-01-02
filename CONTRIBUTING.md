@@ -112,6 +112,13 @@ chore: Update dependencies
 - Verify end-to-end flows
 - Include in same test file or separate integration suite
 
+### Spec Conformance
+
+- `src/__tests__/conformance.test.ts` runs each scenario in the Gateway–SDK parity spec (plain, streamed, tool call, denied, provider error, cached tokens) through the OpenAI and Anthropic wrappers with the providers' fetch mocked, and the Gemini wrapper through a stand-in for the google-genai Interactions resource
+- Every exported span is checked against the rules in `src/__tests__/conformance/spec_v1.json`; traccia-gateway and traccia-py check the same rules and version
+- A known gap is listed under `expected_failures` with the spec's bug ID and the Jira story that fixes it (`untracked` if there is none yet); it must fail with an assertion error, so when your change fixes one, remove its entry
+- A spec change bumps `version` and updates all three repos
+
 ### Test Example
 
 ```typescript
