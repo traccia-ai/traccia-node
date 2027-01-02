@@ -6,6 +6,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   compileBody,
+  compileString,
   CompileError,
   extractFromBody,
   extractVariableNames,
@@ -68,6 +69,48 @@ describe('compile fixtures', () => {
       expect(compiled).toEqual(testCase.expected);
       expect(extras).toEqual(testCase.warn_extras || []);
     }
+  });
+});
+
+
+describe('compile validation with declared variables', () => {
+  it('validates declared required variables even when chat messages are empty', () => {
+    expect(() =>
+      compileBody('chat', { messages: [] }, {}, [{ name: 'topic' }]),
+    ).toThrow(new CompileError('Missing required variables: topic'));
+  });
+
+  it('validates template variables missing from declared list in compileString', () => {
+    expect(() => compileString('Hi {{a}} {{b}}', { a: 'Ada' }, ['a'])).toThrow(
+      new CompileError('Missing required variables: b'),
+    );
+  });
+
+  it('validates all declared and template chat variables up front', () => {
+    expect(() =>
+      compileBody(
+        'chat',
+        {
+          messages: [
+            { role: 'system', content: 'Hi {{a}}' },
+            { role: 'user', content: 'Ask {{b}}' },
+          ],
+        },
+        {},
+        [{ name: 'a' }],
+      ),
+    ).toThrow(new CompileError('Missing required variables: a, b'));
+  });
+
+  it('does not report template-referenced variables as extras when omitted from declared', () => {
+    const { compiled, extras } = compileBody(
+      'text',
+      { text: 'Hi {{a}} {{b}}' },
+      { a: 'Ada', b: 'Lovelace' },
+      [{ name: 'a' }],
+    );
+    expect(compiled).toEqual({ text: 'Hi Ada Lovelace' });
+    expect(extras).toEqual([]);
   });
 });
 
