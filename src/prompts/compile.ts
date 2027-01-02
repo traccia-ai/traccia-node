@@ -52,12 +52,18 @@ export function compileString(
   variables: Record<string, unknown>,
   required?: string[],
 ): { text: string; extras: string[] } {
-  const req = required ?? extractVariableNames(template);
+  const templateVars = extractVariableNames(template);
+  const req = required ? [...required] : [];
+  for (const name of templateVars) {
+    if (!req.includes(name)) {
+      req.push(name);
+    }
+  }
   const missing = req.filter((n) => variables[n] === undefined || variables[n] === null);
   if (missing.length) {
     throw new CompileError(`Missing required variables: ${missing.join(', ')}`);
   }
-  const used = new Set(extractVariableNames(template));
+  const used = new Set(templateVars);
   const extras = Object.keys(variables).filter((k) => !used.has(k));
   const text = template.replace(new RegExp(VAR_RE.source, 'g'), (_m, name: string) =>
     String(variables[name]),
@@ -71,15 +77,16 @@ export function compileBody(
   variables: Record<string, unknown>,
   declared?: Array<Record<string, unknown>>,
 ): { compiled: Record<string, unknown>; extras: string[] } {
-  let required: string[] | undefined;
+  const bodyVars = extractFromBody(promptType, body);
+  let required: string[];
   if (declared?.length) {
     required = declared
       .map((d) => (typeof d.name === 'string' ? d.name : null))
       .filter((n): n is string => !!n);
   } else {
-    required = extractFromBody(promptType, body);
+    required = bodyVars;
   }
-  const used = new Set(required || []);
+  const used = new Set([...required, ...bodyVars]);
 
   if (promptType === 'text') {
     const { text } = compileString(String(body.text ?? ''), variables, required);
@@ -87,12 +94,21 @@ export function compileBody(
     return { compiled: { text }, extras };
   }
 
+  const allRequired = [...required];
+  for (const name of bodyVars) {
+    if (!allRequired.includes(name)) {
+      allRequired.push(name);
+    }
+  }
+  const missing = allRequired.filter((n) => variables[n] === undefined || variables[n] === null);
+  if (missing.length) {
+    throw new CompileError(`Missing required variables: ${missing.join(', ')}`);
+  }
+
   const messagesOut: Array<Record<string, unknown>> = [];
-  let reqOnce: string[] | undefined = required;
   for (const msg of (body.messages as Array<Record<string, unknown>>) || []) {
     if (!msg || typeof msg !== 'object') continue;
-    const { text: content } = compileString(String(msg.content ?? ''), variables, reqOnce);
-    reqOnce = undefined;
+    const { text: content } = compileString(String(msg.content ?? ''), variables);
     messagesOut.push({ ...msg, content });
   }
   const extras = Object.keys(variables).filter((k) => !used.has(k));
